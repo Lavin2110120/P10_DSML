@@ -46,6 +46,7 @@ logs/
 # Données : on ignore tout data/* SAUF les fichiers bruts fournis (data/raw/)
 data/*
 !data/raw/
+database/
 
 # Bases de données locales
 *.db
