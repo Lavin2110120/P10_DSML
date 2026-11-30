@@ -1,0 +1,72 @@
+# Environnement virtuel
+venv/
+env/
+ENV/
+.venv/
+
+# Fichiers de configuration sensibles
+.env
+.env.*
+!.env.example
+
+# Fichiers générés Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+
+# Logs
+*.log
+logs/
+
+# Fichiers temporaires / IDE
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# Données : on ignore tout data/* SAUF les fichiers bruts fournis (data/raw/)
+data/*
+!data/raw/
+
+# Bases de données locales
+*.db
+*.sqlite
+*.sqlite3
+
+# Vector store et modèles téléchargés
+vector_db/
+models/
+
+# Rapports / sorties générés par l'agent
+reports/
+outputs/
+
+# Caches des outils de qualité
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+htmlcov/
+.coverage
+coverage.xml
+
+# Jupyter
+.ipynb_checkpoints
