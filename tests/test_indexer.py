@@ -24,3 +24,38 @@ def test_indexer_errors(monkeypatch,tmp_path):
     path=tmp_path/'empty.json'; path.write_text('[]')
     with pytest.raises(ValueError,match='Aucun chunk'): indexer.run_indexing(path)
     with pytest.raises(ValueError,match='positif'): indexer.run_indexing(path,limit=0)
+
+
+def test_indexer_invalid_chunk_and_store_interrupted(monkeypatch, tmp_path, capsys):
+    source = tmp_path / "docs.json"
+    source.write_text(json.dumps([{"text":"valid document content long enough", "source":"s"}]))
+    monkeypatch.setattr(indexer, "chunk_documents", lambda docs: [{"text":""}, "invalid"])
+    with pytest.raises(ValueError, match="Aucun chunk"):
+        indexer.run_indexing(source)
+    monkeypatch.setattr(indexer, "chunk_documents", lambda docs: [{"text":"This is a valid chunk of sufficient length"}])
+    class Interrupted:
+        def create_index_from_documents(self, chunks): return False
+    monkeypatch.setattr(indexer, "VectorStoreManager", Interrupted)
+    indexer.run_indexing(source, limit=1)
+    assert "interrompue" in capsys.readouterr().out
+
+
+def test_indexer_default_and_json_errors(monkeypatch, tmp_path):
+    monkeypatch.setattr(indexer, "DATA_PROCESSED_DIR", tmp_path)
+    default = tmp_path / "documents.json"
+    default.write_text("{}")
+    with pytest.raises(ValueError, match="liste JSON"):
+        indexer.run_indexing()
+    bad = tmp_path / "bad.json"; bad.write_text("{")
+    with pytest.raises(json.JSONDecodeError): indexer.run_indexing(bad)
+
+
+def test_indexer_relative_path_and_validated_chunk_skipping(monkeypatch, tmp_path, caplog):
+    monkeypatch.setattr(indexer.config, "PROJECT_ROOT", tmp_path)
+    source=tmp_path/"relative.json"; source.write_text(json.dumps([{"text":"a sufficiently long source document", "source":"s"}]))
+    monkeypatch.setattr(indexer, "chunk_documents", lambda docs: ["bad", {"text":"A valid and sufficiently long chunk"}])
+    class Store:
+        def create_index_from_documents(self, chunks): return True
+    monkeypatch.setattr(indexer,"VectorStoreManager",Store)
+    indexer.run_indexing("relative.json")
+    assert "Chunk 0 ignoré" in caplog.text
