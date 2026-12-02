@@ -53,7 +53,6 @@ ollama-pull:
 	ollama pull mistral:7b-instruct
 	ollama pull qwen2.5:7b-instruct
 
-
 test:
 	python -m pytest tests/ --cov=src --cov-report=term-missing
 
@@ -64,22 +63,23 @@ app:
 	python -m streamlit run app/GeminiChat.py
 
 # --- Base de données NBA ---
-db-init:
-	python -m src.ingestion.init_db
+DB_PATH ?= data/processed/nba.db
+DDL_PATH ?= database/nba_db_createdb.sql
+Q ?= Combien de joueurs ?
 
-db-load-dry:
-	python -m src.ingestion.load_excel_to_db --dry-run
+db-init:
+	python -c "import pathlib, sqlite3; p = pathlib.Path('$(DB_PATH)'); p.parent.mkdir(parents=True, exist_ok=True); conn = sqlite3.connect(p); conn.executescript(pathlib.Path('$(DDL_PATH)').read_text(encoding='utf-8')); conn.close(); print(f'Base initialisée : {p}')"
 
 db-load:
-	python -m src.ingestion.load_excel_to_db
+	python -m database.load_excel_to_db --db $(DB_PATH) 
 
-db-check:
-	python -m src.ingestion.check_db
+db-reset:
+	python -m database.load_excel_to_db --db $(DB_PATH) --reset
 
-db: db-init db-load db-check
+db: db-init db-load
 
 sql:
-	python -m database.sql_tool
+	python -m database.sql_tool --db $(DB_PATH) -q "$(Q)"
 
 lint:
 	python -m ruff check src app tests

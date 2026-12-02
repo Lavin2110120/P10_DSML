@@ -42,13 +42,11 @@ logs/
 *.swp
 *.swo
 *~
-app/GeminiChat_sql.py
 arborescenceP10.txt
 
 # Données : on ignore tout data/* SAUF les fichiers bruts fournis (data/raw/)
 data/*
 !data/raw/
-database/
 
 # Bases de données locales
 *.db
@@ -69,7 +67,6 @@ outputs/
 .mypy_cache/
 htmlcov/
 .coverage
-coverage.xml
 
 # Jupyter
 .ipynb_checkpoints

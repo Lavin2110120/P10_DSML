@@ -12,7 +12,8 @@ def test_index_save_reload_and_search(monkeypatch,tmp_path):
     configure(monkeypatch,tmp_path); docs=[{'text':'one document'},{'text':'two document'}]
     store=VectorStoreManager(); assert store.create_index_from_documents(docs)
     loaded=VectorStoreManager(); loaded.load()
-    assert loaded.search('one query',top_k=1)==[docs[0]]
+    results = loaded.search('one query', top_k=1)
+    assert results == [{'text': docs[0]['text'], 'score': pytest.approx(1.0)}]
     with pytest.raises(ValueError): loaded.search('q',0)
 
 def test_validations_and_missing_files(monkeypatch,tmp_path):
@@ -26,3 +27,12 @@ def test_mismatched_index_metadata(monkeypatch,tmp_path):
     configure(monkeypatch,tmp_path); config.FAISS_INDEX_FILE.parent.mkdir(parents=True)
     config.METADATA_FILE.write_text(json.dumps({'embedding_model':'different','documents':[]})); config.FAISS_INDEX_FILE.write_bytes(b'x')
     with pytest.raises(ValueError,match='Réindexez'): VectorStoreManager().load()
+
+
+def test_embedding_count_validation_and_empty_content(monkeypatch, tmp_path):
+    configure(monkeypatch, tmp_path)
+    store = VectorStoreManager()
+    with pytest.raises(ValueError, match="Nombre d'embeddings"):
+        store._validate_embeddings([], 1)
+    with pytest.raises(ValueError, match="non vide"):
+        store.create_index_from_documents([{"text": "  "}])
