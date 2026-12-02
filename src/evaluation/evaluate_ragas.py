@@ -26,6 +26,7 @@ _LOG = logging.getLogger(__name__)
 METRICS = ("faithfulness", "answer_relevancy", "context_precision", "context_recall")
 OUTPUT_COLUMNS = [
     "status", "error", "category", "question", "answer", "contexts", "reference",
+    "route_used", "sql_generated", "sql_error",
     *METRICS,
 ]
 
@@ -199,7 +200,7 @@ def _write_cache(path: Path, cache: dict[str, dict[str, Any]]) -> None:
     temporary.replace(path)
 
 
-def _cache_key(question: str, category: str, reference: str) -> str:
+def _cache_key(question: str, category: str, reference: str, *, mode: str = "rag", database: Path | str | None = None) -> str:
     material = "\0".join(
         (
             str(getattr(config, "GEMINI_MODEL", "")),
@@ -209,6 +210,7 @@ def _cache_key(question: str, category: str, reference: str) -> str:
             question,
             category,
             reference,
+            *( (mode, str(database) if database is not None else "") if mode != "rag" else () ),
         )
     )
     return hashlib.sha256(material.encode("utf-8")).hexdigest()
@@ -262,6 +264,136 @@ def _new_typed_agent(model_name: str) -> Any:
         )
 
 
+
+_STATISTICAL_RE = re.compile(
+    r"\b(?:combien|nombre|total|moyenne|maximum|minimum|meilleur(?:s)?|"
+    r"plus de|moins de|points?|rebonds?|passes?|matchs?|victoires?|"
+    r"statistiques?|stats?|classement|top\s*\d+|pourcentage|score|"
+    r"saison\s+\d{4}\s*[-–/]\s*\d{2,4})\b|\b\d+\s*(?:points?|matchs?)\b",
+    re.IGNORECASE,
+)
+_QUALITATIVE_RE = re.compile(
+    r"\b(?:pourquoi|comment|analyse|explique|expliquer|avis|opinion|"
+    r"narratif|narrative|contexte|discussion|forum|raisons?|compare|"
+    r"interpr(?:ète|eter|étation)|impact|évolution)\b",
+    re.IGNORECASE,
+)
+
+
+def classify_route(question: str, category: str = "", mode: str = "hybrid") -> str:
+    """Choisit sql/rag/hybrid. Les catégories mixte/hybride imposent les deux voies."""
+    selected_mode = str(mode or "rag").casefold()
+    if selected_mode not in {"rag", "hybrid"}:
+        raise ValueError("mode doit être 'rag' ou 'hybrid'.")
+    if selected_mode == "rag":
+        return "rag"
+    normalized_category = re.sub(r"[^a-zà-ÿ]+", "_", str(category).casefold()).strip("_")
+    if normalized_category in {"hybride", "hybrid", "mixte", "mixed", "numerique_et_narratif"} or any(
+        token in normalized_category for token in ("hybr", "mixte", "mixed")
+    ):
+        return "hybrid"
+    if normalized_category in {"numerique", "numeric", "statistique", "statistiques", "sql"}:
+        return "sql"
+    statistical = bool(_STATISTICAL_RE.search(question or ""))
+    qualitative = bool(_QUALITATIVE_RE.search(question or ""))
+    if statistical and qualitative:
+        return "hybrid"
+    return "sql" if statistical else "rag"
+
+
+def format_sql_context(sql: str, rows: Any, error: str | None = None) -> str:
+    """Sérialise lisiblement la requête et ses résultats pour les contextes RAGAS."""
+    payload = json.dumps(rows or [], ensure_ascii=False, default=str, sort_keys=True)
+    text = f"SQL exécuté : {sql or '(requête non disponible)'}\nLignes retournées : {payload}"
+    if error:
+        text += f"\nErreur SQL : {error}"
+    return text
+
+
+def _load_sql_agent(database: Path | str | None) -> Any:
+    """Importe l'agent SQL seulement si un échantillon doit réellement utiliser SQL."""
+    try:
+        from database.sql_tool import NBASQLAgent
+    except ImportError:
+        try:
+            from sql_tool import NBASQLAgent
+        except ImportError:
+            from src.database.sql_tool import NBASQLAgent
+    return NBASQLAgent(engine=database)
+
+
+def _execute_sql(question: str, agent: Any) -> dict[str, Any]:
+    """Adapte l'API NBASQLAgent.ask et les versions exportant run_sql_query."""
+    runner = getattr(agent, "run_sql_query", None)
+    if callable(runner):
+        result = runner(question)
+    else:
+        asker = getattr(agent, "ask", None)
+        if not callable(asker):
+            raise TypeError("L'agent SQL ne fournit ni run_sql_query ni ask.")
+        result = asker(question)
+    if not isinstance(result, dict):
+        raise TypeError("La réponse SQL doit être un dictionnaire.")
+    rows = result.get("rows") or []
+    error = result.get("error")
+    sql = result.get("sql_generated") or result.get("sql") or ""
+    return {"sql": str(sql), "rows": rows, "error": str(error) if error else None,
+            "answer": str(result.get("answer") or "")}
+
+
+def _load_summary(source: Any) -> dict[str, Any]:
+    """Normalise un résumé JSON ou une liste de lignes de scores."""
+    if isinstance(source, (str, Path)):
+        with Path(source).open(encoding="utf-8") as stream:
+            source = json.load(stream)
+    if isinstance(source, dict) and "overall" in source:
+        return source
+    rows = source if isinstance(source, list) else source.get("records", []) if isinstance(source, dict) else []
+    def average(items: list[dict[str, Any]]) -> dict[str, float | None]:
+        result: dict[str, float | None] = {}
+        for metric in METRICS:
+            values = pd.to_numeric(pd.Series([item.get(metric) for item in items]), errors="coerce").dropna()
+            result[metric] = float(values.mean()) if len(values) else None
+        return result
+    return {"overall": average(rows), "categories": {
+        str(category): average([row for row in rows if str(row.get("category", "non_classé")) == str(category)])
+        for category in dict.fromkeys(str(row.get("category", "non_classé")) for row in rows)
+    }}
+
+
+def compare_summaries(baseline: Any, current: Any) -> dict[str, Any]:
+    """Retourne les deltas (courant - baseline) par métrique et catégorie."""
+    before, after = _load_summary(baseline), _load_summary(current)
+    def deltas(old: dict[str, Any], new: dict[str, Any]) -> dict[str, float | None]:
+        result = {}
+        for metric in METRICS:
+            a, b = old.get(metric), new.get(metric)
+            result[metric] = float(b) - float(a) if a is not None and b is not None else None
+        return result
+    old_categories, new_categories = before.get("categories", {}), after.get("categories", {})
+    return {"baseline": before, "current": after,
+            "overall_delta": deltas(before.get("overall", {}), after.get("overall", {})),
+            "category_deltas": {
+                category: deltas(old_categories.get(category, {}), new_categories.get(category, {}))
+                for category in sorted(set(old_categories) | set(new_categories))
+            }}
+
+
+def _write_comparison(path: Path, frame: pd.DataFrame, baseline: Path) -> tuple[Path, Path]:
+    current_summary = _load_summary(frame.to_dict(orient="records"))
+    comparison = compare_summaries(baseline, current_summary)
+    json_path = path.with_name(path.stem + ".comparison.json")
+    markdown_path = path.with_name(path.stem + ".comparison.md")
+    json_path.write_text(json.dumps(comparison, ensure_ascii=False, indent=2), encoding="utf-8")
+    lines = ["# Comparaison avant / après", "", "Delta = score courant − score baseline.", "",
+             "## Global", "", "| Métrique | Delta |", "|---|---:|"]
+    lines += [f"| {metric} | {comparison['overall_delta'][metric] if comparison['overall_delta'][metric] is not None else 'N/A'} |" for metric in METRICS]
+    for category, values in comparison["category_deltas"].items():
+        lines += ["", f"## {category}", "", "| Métrique | Delta |", "|---|---:|"]
+        lines += [f"| {metric} | {values[metric] if values[metric] is not None else 'N/A'} |" for metric in METRICS]
+    markdown_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return json_path, markdown_path
+
 def _generate_answer(
     question: str,
     contexts: list[str],
@@ -305,6 +437,9 @@ def build_ragas_dataset(
     agent: Any | None = None,
     limiter: SlidingWindowRateLimiter | None = None,
     cache_path: Path | None = None,
+    mode: str = "rag",
+    database: Path | str | None = None,
+    sql_agent: Any | None = None,
 ) -> list[dict[str, Any]]:
     """Produit une ligne par question; les erreurs restent présentes dans le résultat."""
     path = cache_path or Path(config.ANSWERS_CACHE_FILE)
@@ -336,7 +471,7 @@ def build_ragas_dataset(
         question = item["question"]
         reference = item.get("reference", item.get("ground_truth", "")) or ""
         category = item.get("category", "non_classé") or "non_classé"
-        key = _cache_key(question, category, reference)
+        key = _cache_key(question, category, reference, mode=mode, database=database)
         row: dict[str, Any] = {
             "key": key,
             "status": "error",
@@ -346,6 +481,9 @@ def build_ragas_dataset(
             "answer": "",
             "contexts": [],
             "reference": reference,
+            "route_used": "rag",
+            "sql_generated": "",
+            "sql_error": "",
         }
         if not question.strip():
             row["error"] = "ValueError: question vide dans le fichier source."
@@ -357,31 +495,62 @@ def build_ragas_dataset(
                 status="ok",
                 answer=str(saved.get("answer", "")),
                 contexts=list(saved.get("contexts", [])),
+                route_used=str(saved.get("route_used", "rag")),
+                sql_generated=str(saved.get("sql_generated", "")),
+                sql_error=str(saved.get("sql_error", "")),
             )
             output.append(row)
             continue
         try:
-            with span("rag.evaluate_retrieve_answer", question_length=len(question)):
-                retrieved = retrieval_store.search(question, top_k=int(config.SEARCH_K))
-                contexts = [
-                    str(doc.get("text") or doc.get("content") or doc.get("page_content") or "")
-                    for doc in retrieved
-                ]
-                contexts = [context for context in contexts if context.strip()]
-                generated = _generate_answer(
-                    question,
-                    contexts,
-                    model_name,
-                    answer_model,
-                    active_agent,
-                    rate_limiter,
-                    retries,
-                    base_delay,
-                )
+            requested_route = classify_route(question, category, mode)
+            route_used = requested_route
+            sql_context = ""
+            sql_result: dict[str, Any] | None = None
+            if requested_route in {"sql", "hybrid"}:
+                try:
+                    active_sql_agent = sql_agent if sql_agent is not None else _load_sql_agent(database)
+                    sql_result = _execute_sql(question, active_sql_agent)
+                    row["sql_generated"] = sql_result["sql"]
+                    row["sql_error"] = sql_result["error"] or ""
+                    sql_context = format_sql_context(sql_result["sql"], sql_result["rows"], sql_result["error"])
+                    if sql_result["error"] or not sql_result["rows"]:
+                        route_used = "sql_fallback_rag"
+                except Exception as sql_exc:
+                    row["sql_error"] = _safe_error(sql_exc)
+                    sql_context = format_sql_context("", [], row["sql_error"])
+                    route_used = "sql_fallback_rag"
+            needs_rag = requested_route in {"rag", "hybrid"} or route_used == "sql_fallback_rag"
+            rag_contexts: list[str] = []
+            with span("rag.evaluate_retrieve_answer", question_length=len(question), route=requested_route):
+                if needs_rag:
+                    retrieved = retrieval_store.search(question, top_k=int(config.SEARCH_K))
+                    rag_contexts = [
+                        str(doc.get("text") or doc.get("content") or doc.get("page_content") or "")
+                        for doc in retrieved
+                    ]
+                    rag_contexts = [context for context in rag_contexts if context.strip()]
+                if requested_route == "sql" and route_used == "sql":
+                    contexts = [sql_context]
+                    sql_answer = sql_result.get("answer", "") if sql_result else ""
+                    answer = sql_answer or (
+                        f"Résultat SQL : {json.dumps(sql_result['rows'], ensure_ascii=False, default=str)}"
+                        if sql_result else ""
+                    )
+                    generated = {"answer": answer, "sources": contexts}
+                else:
+                    include_sql_context = bool(sql_context) and (
+                        requested_route == "hybrid" or route_used == "sql_fallback_rag"
+                    )
+                    contexts = ([sql_context] if include_sql_context else []) + rag_contexts
+                    generated = _generate_answer(
+                        question, contexts, model_name, answer_model, active_agent,
+                        rate_limiter, retries, base_delay,
+                    )
             if not generated["answer"]:
                 raise ValueError("Le modèle a retourné une réponse vide.")
-            row.update(status="ok", answer=generated["answer"], contexts=contexts)
-            cache[key] = {"key": key, "status": "ok", "answer": row["answer"], "contexts": contexts}
+            row.update(status="ok", answer=generated["answer"], contexts=contexts, route_used=route_used)
+            cache[key] = {"key": key, "status": "ok", "answer": row["answer"], "contexts": contexts,
+                          "route_used": route_used, "sql_generated": row["sql_generated"], "sql_error": row["sql_error"]}
             _write_cache(path, cache)
         except Exception as exc:
             row["error"] = _safe_error(exc)
@@ -615,6 +784,9 @@ def _write_results(records: list[dict[str, Any]], evaluation: pd.DataFrame) -> t
             "answer": record.get("answer", ""),
             "contexts": json.dumps(record.get("contexts", []), ensure_ascii=False),
             "reference": record.get("reference", ""),
+            "route_used": record.get("route_used", "rag"),
+            "sql_generated": record.get("sql_generated", ""),
+            "sql_error": record.get("sql_error", ""),
         }
         row.update({metric: scores.at[index, metric] for metric in METRICS})
         rows.append(row)
@@ -687,6 +859,11 @@ def _parse_categories(values: Iterable[str] | None) -> set[str] | None:
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--questions", type=Path, default=config.QUESTIONS_FILE)
+    parser.add_argument("--mode", choices=("rag", "hybrid"), default="rag",
+                        help="Mode rag historique (défaut) ou routage hybride SQL+RAG.")
+    parser.add_argument("--db", type=Path, default=Path("data/processed/nba.db"),
+                        help="Fichier SQLite NBA utilisé en mode hybrid (défaut: data/processed/nba.db).")
+    parser.add_argument("--compare", type=Path, help="JSON baseline (export de scores ou résumé) à comparer.")
     parser.add_argument("--limit", type=int, default=int(getattr(config, "RAGAS_MAX_QUESTIONS", 0)))
     parser.add_argument(
         "--categories", nargs="+", help="Catégories à inclure (séparées par espaces ou virgules)."
@@ -714,7 +891,12 @@ def main(argv: list[str] | None = None) -> None:
         "Débit Gemini global génération/juge : %d/minute.",
         len(rows), len(rows), 4 * len(rows), rpm,
     )
-    records = build_ragas_dataset(rows, reuse_cache=args.reuse_cache or args.resume)
+    if args.mode == "hybrid":
+        records = build_ragas_dataset(rows, reuse_cache=args.reuse_cache or args.resume,
+                                      mode=args.mode, database=args.db)
+    else:
+        # Appel conservé à la signature historique pour les intégrations/tests patchant le builder.
+        records = build_ragas_dataset(rows, reuse_cache=args.reuse_cache or args.resume)
     generation_successes = sum(record.get("status") == "ok" for record in records)
     generation_errors = len(records) - generation_successes
     if not generation_successes:
@@ -737,10 +919,14 @@ def main(argv: list[str] | None = None) -> None:
         raise
     frame, nan_count = _write_results(records, evaluation)
     try:
-        Path(config.SCORES_JSON).write_text(
+        scores_json_path = Path(config.SCORES_JSON)
+        scores_json_path.write_text(
             json.dumps(frame.to_dict(orient="records"), ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
+        if args.compare:
+            comparison_json, comparison_md = _write_comparison(scores_json_path, frame, args.compare)
+            _LOG.info("Comparaison avant/après : %s; %s.", comparison_json, comparison_md)
     except (OSError, TypeError) as exc:
         _LOG.warning("Export JSON des scores impossible (%s).", type(exc).__name__)
     _LOG.info(
