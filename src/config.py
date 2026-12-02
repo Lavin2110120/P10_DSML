@@ -30,8 +30,8 @@ def _path(name: str, default: Path) -> Path:
 
 GEMINI_API_KEY = _env("GEMINI_API_KEY", _env("GOOGLE_API_KEY"))
 GOOGLE_API_KEY = GEMINI_API_KEY  # Alias utilisé par les intégrations Google.
-GEMINI_MODEL = _env("GEMINI_MODEL", "gemini-2.5-flash-lite")
-GEMINI_JUDGE_MODEL = _env("GEMINI_JUDGE_MODEL", "gemini-2.5-flash-lite")
+GEMINI_MODEL = _env("GEMINI_MODEL", "gemini-3.5-flash-lite")
+GEMINI_JUDGE_MODEL = _env("GEMINI_JUDGE_MODEL", "gemini-3.5-flash-lite")
 GEMINI_EMBEDDING_MODEL = _env("GEMINI_EMBEDDING_MODEL", "gemini-embedding-001")
 MODEL_NAME = GEMINI_MODEL
 GENERATION_MODEL = GEMINI_MODEL
@@ -69,6 +69,7 @@ LOGS_DIR = _path("LOGS_DIR", PROJECT_ROOT / "logs")
 LOG_DIR = LOGS_DIR
 LOG_FILE = LOGS_DIR / "app.log"
 DATABASE_DIR = PROJECT_ROOT / "database"
+EXCEL_PATH = _path("EXCEL_PATH", DATA_RAW_DIR / "regular NBA.xlsx")
 for _directory in (DATA_PROCESSED_DIR, EVALUATION_DIR, VECTOR_DB_DIR, LOGS_DIR, REPORTS_DIR):
     _directory.mkdir(parents=True, exist_ok=True)
 
@@ -91,3 +92,17 @@ GEMINI_TIMEOUT = float(_env("GEMINI_TIMEOUT", "120") or "120")
 
 # Vérifier aussi le modèle HF local une fois les constantes configurées.
 configure_huggingface_offline()
+
+# Configuration SQL/ingestion NBA (les secrets et URL restent dans .env).
+DATABASE_PATH = _path("DATABASE_PATH", DATA_PROCESSED_DIR / "nba.db")
+# La base par défaut est SQLite locale ; aucun pilote PostgreSQL n'est requis.
+_default_database_url = "sqlite:///" + DATABASE_PATH.as_posix()
+_configured_database_url = _env("DATABASE_URL")
+DATABASE_URL = (
+    _configured_database_url
+    if _configured_database_url and _configured_database_url.lower().startswith("sqlite:")
+    else _default_database_url
+)
+SQL_GEMINI_MODEL = _env("SQL_GEMINI_MODEL", "gemini-3.5-flash-lite")
+SQL_MAX_LIMIT = max(1, int(_env("SQL_MAX_LIMIT", "100") or "100"))
+REJECTS_CSV_PATH = str(_path("REJECTS_CSV_PATH", DATA_PROCESSED_DIR / "rejects.csv"))

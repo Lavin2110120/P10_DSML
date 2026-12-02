@@ -149,23 +149,50 @@ class VectorStoreManager:
         if self.index.d != self.dimension:
             raise ValueError(f"Dimension d'index incompatible : {self.index.d} vs {self.dimension}. Réindexez !")
 
-    def search(self, query: str, top_k: int | None = None) -> list[dict[str, Any]]:
-        """Retrieve the most similar chunks, instrumenting only non-sensitive fields."""
+    def search(
+        self,
+        query: str,
+        top_k: int | None = None,
+        min_score: float | None = None,
+    ) -> list[dict[str, Any]]:
+        """Retrieve similar chunks, optionally excluding scores below a cutoff.
+
+        ``None`` uses the project's optional MIN_SIMILARITY_SCORE setting; when
+        absent, 0.0 is used (non-negative cosine similarity). Existing callers
+        that pass only ``query`` and/or ``top_k`` remain compatible.
+        """
         k = int(config.SEARCH_K if top_k is None else top_k)
         if k < 1:
             raise ValueError("top_k doit être un entier positif.")
-        with span("rag.faiss_search", top_k=k) as trace:
-            results = self._search_uninstrumented(query, k)
+        cutoff = getattr(config, "MIN_SIMILARITY_SCORE", 0.0) if min_score is None else min_score
+        if cutoff is not None:
+            cutoff = float(cutoff)
+            if not np.isfinite(cutoff):
+                raise ValueError("min_score doit être une valeur finie ou None.")
+        with span("rag.faiss_search", top_k=k, min_score=cutoff) as trace:
+            results = self._search_uninstrumented(query, k, cutoff)
             if trace is not None and hasattr(trace, "set_attribute"):
                 trace.set_attribute("result_count", len(results))
             return results
 
-    def _search_uninstrumented(self, query: str, top_k: int) -> list[dict[str, Any]]:
+    def _search_uninstrumented(
+        self, query: str, top_k: int, min_score: float | None = None
+    ) -> list[dict[str, Any]]:
         if self.index is None:
             self.load()
         vectors = get_embeddings([query], kind="query")
         self._validate_embeddings(vectors, 1)
         query_vector = np.asarray(vectors, dtype="float32")
         faiss.normalize_L2(query_vector)
-        _, indices = self.index.search(query_vector, top_k)
-        return [self.metadata[i] for i in indices[0] if i != -1 and i < len(self.metadata)]
+        scores, indices = self.index.search(query_vector, top_k)
+        results: list[dict[str, Any]] = []
+        for score, index in zip(scores[0], indices[0]):
+            if index == -1 or index >= len(self.metadata):
+                continue
+            similarity = float(score)
+            if min_score is not None and similarity < min_score:
+                continue
+            chunk = dict(self.metadata[index])
+            chunk["score"] = similarity
+            results.append(chunk)
+        return results

@@ -1,60 +1,65 @@
-"""Application Streamlit de chat RAG avec Gemini et validation Pydantic."""
+"""Application Streamlit de chat RAG avec réponses Pydantic structurées."""
 import sys
 from pathlib import Path
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from src.config import SEARCH_K
-from src.rag.vector_store import VectorStoreManager
-from src.llm.structured_rag import SYSTEM_PROMPT, _source_chunks, create_llm_client
-from src.models import RAGAnswer
 import streamlit as st
 
+from src import config
+from src.rag.vector_store import VectorStoreManager
+from src.llm.structured_rag import generate_structured_answer
+
 st.set_page_config(page_title="Assistant RAG NBA", page_icon="🏀", layout="wide")
+
 
 @st.cache_resource
 def init_rag():
     vsm = VectorStoreManager()
     vsm.load()
-    client = create_llm_client()
-    return vsm, client
+    return vsm
+
 
 st.title("🏀 Assistant RAG - Analyse NBA & Forums")
 try:
-    vsm, client = init_rag()
+    vsm = init_rag()
     st.sidebar.success("Index FAISS connecté ✅ (embeddings configurés)")
-except Exception as e:
-    st.sidebar.error(f"Erreur d'initialisation : {e}")
+except Exception as exc:
+    st.sidebar.error(f"Erreur d'initialisation : {exc}")
     st.stop()
+
+top_k = st.sidebar.number_input("Nombre de sources (top_k)", min_value=1, max_value=20, value=int(config.SEARCH_K), step=1)
+minimum = getattr(config, "MIN_SIMILARITY_SCORE", None)
+if minimum is None:
+    min_score = st.sidebar.number_input("Similarité minimale", min_value=-1.0, max_value=1.0, value=0.0, step=0.05)
+else:
+    min_score = st.sidebar.number_input("Similarité minimale", min_value=-1.0, max_value=1.0, value=float(minimum), step=0.05)
+
 if "messages" not in st.session_state:
     st.session_state.messages = []
 for msg in st.session_state.messages:
     with st.chat_message(msg["role"]):
         st.markdown(msg["content"])
+
 if prompt := st.chat_input("Posez votre question..."):
     st.session_state.messages.append({"role": "user", "content": prompt})
     with st.chat_message("user"):
         st.markdown(prompt)
     with st.chat_message("assistant"):
         with st.spinner("Recherche et génération..."):
-            docs = vsm.search(prompt, top_k=SEARCH_K)
-            context = "\n\n---\n\n".join(d.get("text") or d.get("content") or d.get("page_content") or "" for d in docs)
-            message = f"Question : {prompt}\n\nContexte :\n{context}"
-            placeholder = st.empty()
-            full_answer = ""
-            for chunk in client.stream_content(message, system_prompt=SYSTEM_PROMPT):
-                full_answer += chunk
-                placeholder.markdown(full_answer + "▌")
-            placeholder.markdown(full_answer)
-            sources = _source_chunks(docs)
-            grounded = bool(context.strip() and sources)
-            answer = RAGAnswer(
-                answer=full_answer or "Je ne dispose pas d'informations suffisantes dans le contexte.",
-                sources=sources,
-                grounded=grounded,
-                abstained=not grounded,
+            answer = generate_structured_answer(
+                prompt, vector_store=vsm, top_k=int(top_k), min_score=float(min_score)
             )
+        if answer.abstained:
+            st.info(f"⛔ **Réponse non étayée** — {answer.answer}")
+        else:
+            st.markdown(answer.answer)
+            st.caption("✅ Réponse appuyée par les sources récupérées")
             with st.expander("Sources consultées"):
                 for idx, doc in enumerate(answer.sources, 1):
-                    st.write(f"**Source {idx} :** {doc.source or doc.metadata.get('source', 'Inconnue')}")
-                    st.caption(doc.text[:300] + "...")
+                    source_name = doc.source or doc.metadata.get("source", "Inconnue")
+                    score = getattr(doc, "score", None)
+                    score_label = f" · similarité {float(score):.3f}" if score is not None else ""
+                    st.write(f"**Source {idx} :** {source_name}{score_label}")
+                    st.caption(doc.text[:300] + ("..." if len(doc.text) > 300 else ""))
     st.session_state.messages.append({"role": "assistant", "content": answer.answer})

@@ -1,123 +1,397 @@
-"""RAGAS evaluation using the project vector store and configured Gemini models."""
+"""Évalue le RAG SportSee avec RAGAS, reprise sur cache et débit contrôlé."""
 from __future__ import annotations
 
 import argparse
 import hashlib
 import json
 import logging
+import os
+import re
+import time
+from collections import deque
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, Deque, Iterable, TypedDict
 
 import pandas as pd
 
 from src import config
 from src.llm import embeddings as project_embeddings
-from src.llm.gemini_client import GeminiClient, create_llm_client
+from src.llm.gemini_client import GeminiClient, create_llm_client, get_shared_rate_limiter
 from src.observability import span
 from src.rag.vector_store import VectorStoreManager
 from src.ssl_bypass import apply_ssl_bypass
 
 apply_ssl_bypass()
 _LOG = logging.getLogger(__name__)
+METRICS = ("faithfulness", "answer_relevancy", "context_precision", "context_recall")
+OUTPUT_COLUMNS = [
+    "status", "error", "category", "question", "answer", "contexts", "reference",
+    *METRICS,
+]
 
 
-def load_qa_dataset(path: Path | str | None = None) -> tuple[list[dict[str, Any]], bool]:
-    """Load questions, optional references, and optional category labels."""
+class GeneratedAnswer(TypedDict):
+    """Forme normalisée conservée dans le cache et dans les exports."""
+
+    answer: str
+    sources: list[str]
+
+
+class SlidingWindowRateLimiter:
+    """Limiteur thread-safe de requêtes par fenêtre glissante et par modèle."""
+
+    def __init__(
+        self,
+        requests_per_minute: int = 10,
+        window_seconds: float = 60.0,
+        clock: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
+        if requests_per_minute < 1:
+            raise ValueError("La limite de requêtes par minute doit être positive.")
+        self.rpm = requests_per_minute
+        self.window = window_seconds
+        self.clock = clock
+        self.sleep = sleep
+        self._calls: Deque[float] = deque()
+
+    def acquire(self) -> None:
+        while True:
+            now = self.clock()
+            while self._calls and now - self._calls[0] >= self.window:
+                self._calls.popleft()
+            if len(self._calls) < self.rpm:
+                self._calls.append(now)
+                return
+            self.sleep(max(0.0, self.window - (now - self._calls[0])) + 0.001)
+
+
+def _safe_error(exc: Exception) -> str:
+    """Formate une erreur en masquant les clés connues et les tokens Google."""
+    message = str(exc)
+    for secret in (getattr(config, "GEMINI_API_KEY", None), getattr(config, "GOOGLE_API_KEY", None)):
+        if secret:
+            message = message.replace(str(secret), "[MASQUÉ]")
+    message = re.sub(r"AIza[0-9A-Za-z_\-]{20,}", "[CLÉ GOOGLE MASQUÉE]", message)
+    return f"{type(exc).__name__}: {message[:1000]}"
+
+
+def _retry_delay(exc: Exception, attempt: int, base_delay: float) -> float | None:
+    """Calcule un délai de reprise pour les erreurs de quota 429 et les indisponibilités 503."""
+    detail = " ".join(
+        str(value)
+        for value in (
+            exc,
+            getattr(exc, "code", ""),
+            getattr(exc, "status_code", ""),
+            getattr(exc, "status", ""),
+            getattr(exc, "message", ""),
+            getattr(exc, "body", ""),
+            getattr(exc, "details", ""),
+            getattr(exc, "response", ""),
+        )
+    )
+    status = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+    is_quota = (
+        status == 429
+        or "429" in detail
+        or "RESOURCE_EXHAUSTED" in detail.upper()
+        or str(getattr(exc, "status", "")).upper() == "RESOURCE_EXHAUSTED"
+    )
+    if is_quota:
+        match = re.search(r"retry[_ ]?delay[^0-9]*(\d+(?:\.\d+)?)\s*s", detail, re.I)
+        if match:
+            return max(float(match.group(1)), 0.0)
+        return max(base_delay, 0.0) * (2**attempt)
+
+    is_unavailable = (
+        status == 503
+        or "503" in detail
+        or "UNAVAILABLE" in detail.upper()
+        or "SERVICE UNAVAILABLE" in detail.upper()
+    )
+    if is_unavailable:
+        return min(5.0 * (2**attempt), 30.0)
+    return None
+
+
+def call_with_retry(
+    operation: Callable[[], Any],
+    limiter: SlidingWindowRateLimiter,
+    retries: int = 3,
+    base_delay: float = 2.0,
+    sleep: Callable[[float], None] = time.sleep,
+) -> Any:
+    """Exécute un appel limité, avec reprises exponentielles sur 429 et 503 transitoires."""
+    for attempt in range(retries + 1):
+        limiter.acquire()
+        try:
+            return operation()
+        except Exception as exc:
+            delay = _retry_delay(exc, attempt, base_delay)
+            if delay is None or attempt >= retries:
+                raise
+            _LOG.warning(
+                "Erreur transitoire/quota; nouvelle tentative %d/%d dans %.1f s.",
+                attempt + 1,
+                retries,
+                delay,
+            )
+            sleep(delay)
+    raise RuntimeError("État de reprise inaccessible.")
+
+
+def load_qa_dataset(path: Path | str | None = None) -> list[dict[str, str]]:
+    """Lit toutes les lignes valides et conserve catégorie et référence."""
     source = Path(path) if path is not None else Path(config.QUESTIONS_FILE)
     if not source.is_file():
         raise FileNotFoundError(f"Fichier de questions introuvable : {source}")
     frame = pd.read_csv(source)
     if "question" not in frame.columns:
         raise ValueError(f"Colonne 'question' manquante dans {source}")
-    ground_truth_column = next(
-        (column for column in ("ground_truth_expected", "ground_truth", "reference") if column in frame.columns),
+    reference_col = next(
+        (col for col in ("ground_truth_expected", "ground_truth", "reference") if col in frame),
         None,
     )
-    category_column = next((column for column in ("category", "catégorie") if column in frame.columns), None)
-    qa: list[dict[str, Any]] = []
-    for _, row in frame.iterrows():
-        question = "" if pd.isna(row["question"]) else str(row["question"]).strip()
+    category_col = next((col for col in ("category", "catégorie", "categorie") if col in frame), None)
+    rows: list[dict[str, str]] = []
+    for row_number, (_, row) in enumerate(frame.iterrows()):
+        question_value = row.get("question")
+        question = "" if pd.isna(question_value) else str(question_value).strip()
         if not question:
-            _LOG.warning("Question vide ignorée dans %s.", source)
-            continue
-        item: dict[str, Any] = {"question": question, "ground_truth": ""}
-        if ground_truth_column and pd.notna(row[ground_truth_column]):
-            item["ground_truth"] = str(row[ground_truth_column])
-        if category_column:
-            item["category"] = str(row[category_column]) if pd.notna(row[category_column]) else "non_classé"
-        qa.append(item)
-    return qa, category_column is not None
+            _LOG.warning("Ligne %d conservée avec une erreur : question vide.", row_number + 2)
+        ref = row.get(reference_col, "") if reference_col else ""
+        category = row.get(category_col, "non_classé") if category_col else "non_classé"
+        rows.append(
+            {
+                "question": question,
+                "reference": "" if pd.isna(ref) else str(ref).strip(),
+                "category": "non_classé" if pd.isna(category) else str(category).strip(),
+            }
+        )
+    return rows
 
 
-def _cache_read(path: Path) -> dict[str, dict[str, Any]]:
-    cache: dict[str, dict[str, Any]] = {}
-    if path.exists():
+def _read_cache(path: Path) -> dict[str, dict[str, Any]]:
+    cached: dict[str, dict[str, Any]] = {}
+    if not path.exists():
+        return cached
+    try:
         with path.open(encoding="utf-8") as stream:
             for line in stream:
                 try:
                     item = json.loads(line)
-                    cache[item["key"]] = item
-                except (ValueError, KeyError, TypeError):
-                    _LOG.warning("Ligne JSONL de cache ignorée.")
-    return cache
+                    if isinstance(item, dict) and item.get("key") and item.get("status") == "ok":
+                        cached[str(item["key"])] = item
+                except (json.JSONDecodeError, TypeError):
+                    _LOG.warning("Une ligne illisible du cache a été ignorée.")
+    except OSError as exc:
+        _LOG.warning("Cache illisible (%s); une nouvelle génération sera tentée.", type(exc).__name__)
+    return cached
 
 
-def build_ragas_dataset(qa: list[dict[str, Any]], reuse_cache: bool = False) -> list[dict[str, Any]]:
-    """Retrieve contexts, generate answers, and update a reusable JSONL cache."""
-    cache_file = Path(config.ANSWERS_CACHE_FILE)
-    cache = _cache_read(cache_file) if reuse_cache else {}
-    store = VectorStoreManager()
-    store.load()
-    llm = GeminiClient()
-    records: list[dict[str, Any]] = []
-    for item in qa:
-        question = item["question"]
-        cache_material = "\0".join((
-            getattr(config, "GEMINI_MODEL", ""),
-            getattr(config, "EMBEDDING_PROVIDER", ""),
+def _write_cache(path: Path, cache: dict[str, dict[str, Any]]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    with temporary.open("w", encoding="utf-8") as stream:
+        for item in cache.values():
+            stream.write(json.dumps(item, ensure_ascii=False) + "\n")
+    temporary.replace(path)
+
+
+def _cache_key(question: str, category: str, reference: str) -> str:
+    material = "\0".join(
+        (
+            str(getattr(config, "GEMINI_MODEL", "")),
+            str(getattr(config, "GEMINI_JUDGE_MODEL", "")),
+            str(getattr(config, "EMBEDDING_PROVIDER", "")),
             project_embeddings.get_embedding_model_name(),
             question,
-        ))
-        key = hashlib.sha256(cache_material.encode("utf-8")).hexdigest()
-        if key in cache:
-            record = dict(cache[key])
-        else:
-            try:
-                with span("rag.evaluate_retrieve_answer", question_length=len(question)):
-                    retrieved = store.search(question, top_k=config.SEARCH_K)
-                    contexts = [str(doc.get("text") or doc.get("content") or doc.get("page_content") or "") for doc in retrieved]
-                    prompt = f"Question : {question}\n\nContexte :\n" + "\n\n---\n\n".join(contexts)
-                    response = llm.generate_content(prompt)
-                record = {
-                    "key": key,
-                    "user_input": question,
-                    "response": response,
-                    "retrieved_contexts": contexts,
-                    "reference": item.get("ground_truth", ""),
-                }
-            except Exception as exc:
-                _LOG.warning("Question ignorée (%s) : %s", question[:60], exc)
-                continue
-        record["user_input"] = question
-        record.setdefault("retrieved_contexts", [])
-        if item.get("ground_truth"):
-            record["reference"] = item["ground_truth"]
-        if "category" in item:
-            record["category"] = item["category"]
-        records.append(record)
-    cache_file.parent.mkdir(parents=True, exist_ok=True)
-    merged = dict(cache)
-    for record in records:
-        merged[record["key"]] = {key: value for key, value in record.items() if key != "category"}
-    cache_file.write_text(
-        "".join(json.dumps(value, ensure_ascii=False) + "\n" for value in merged.values()),
-        encoding="utf-8",
+            category,
+            reference,
+        )
     )
-    return records
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()
 
 
-def _ragas_embeddings():
-    """Expose the configured provider through RAGAS's LangChain interface."""
+def _new_typed_agent(model_name: str) -> Any:
+    """Crée un agent Pydantic AI Google, en respectant la clé et la politique TLS."""
+    from pydantic import BaseModel, Field
+    from pydantic_ai import Agent
+
+    class RAGAnswer(BaseModel):
+        answer: str = Field(min_length=1, description="Réponse française fondée sur le contexte")
+        sources: list[str] = Field(default_factory=list, description="Extraits de contexte utilisés")
+
+    api_key = getattr(config, "GEMINI_API_KEY", None) or getattr(config, "GOOGLE_API_KEY", None)
+    if api_key:
+        os.environ["GOOGLE_API_KEY"] = str(api_key)
+
+    system_prompt = (
+        "Réponds en français, uniquement d'après les contextes. N'invente aucun fait. "
+        "Retourne une réponse concise et les extraits exacts utilisés dans sources."
+    )
+    # Les versions récentes utilisent GoogleModel/GoogleProvider et l'identifiant
+    # fournisseur `google` (pas l'ancien `google-gla`). Le client dédié assure le
+    # respect de DISABLE_SSL_VERIFY même avec le transport httpx2 de google-genai.
+    try:
+        from pydantic_ai.models.google import GoogleModel
+        from pydantic_ai.providers.google import GoogleProvider
+
+        provider_kwargs: dict[str, Any] = {"api_key": api_key} if api_key else {}
+        if getattr(config, "DISABLE_SSL_VERIFY", False):
+            import httpx2
+
+            provider_kwargs["http_client"] = httpx2.AsyncClient(
+                verify=False,
+                timeout=httpx2.Timeout(1200.0, connect=5.0),
+            )
+        provider = GoogleProvider(**provider_kwargs)
+        model = GoogleModel(model_name, provider=provider)
+        return Agent(model, output_type=RAGAnswer, system_prompt=system_prompt)
+    except Exception as exc:
+        _LOG.warning(
+            "Initialisation explicite GoogleModel/GoogleProvider impossible (%s); "
+            "essai avec le fournisseur google standard.",
+            type(exc).__name__,
+        )
+        return Agent(
+            f"google:{model_name}",
+            output_type=RAGAnswer,
+            system_prompt=system_prompt,
+        )
+
+
+def _generate_answer(
+    question: str,
+    contexts: list[str],
+    model_name: str,
+    llm: Any,
+    agent: Any | None,
+    limiter: SlidingWindowRateLimiter,
+    retries: int,
+    base_delay: float,
+) -> GeneratedAnswer:
+    context_block = "\n\n---\n\n".join(contexts)
+    prompt = f"Question : {question}\n\nContexte :\n{context_block}"
+    if agent is not None:
+        result = call_with_retry(
+            lambda: agent.run_sync(prompt), limiter, retries, base_delay
+        )
+        output = result.output
+        return {"answer": str(output.answer).strip(), "sources": list(output.sources)}
+    raw = call_with_retry(
+        lambda: llm.generate_content(
+            prompt,
+            system_prompt=(
+                "Réponds en français, uniquement d'après le contexte. "
+                "N'invente aucun fait et reste concis."
+            ),
+            temperature=0.0,
+        ),
+        limiter,
+        retries,
+        base_delay,
+    )
+    return {"answer": str(raw or "").strip(), "sources": contexts}
+
+
+def build_ragas_dataset(
+    qa: list[dict[str, str]],
+    reuse_cache: bool = False,
+    *,
+    store: Any | None = None,
+    llm: Any | None = None,
+    agent: Any | None = None,
+    limiter: SlidingWindowRateLimiter | None = None,
+    cache_path: Path | None = None,
+) -> list[dict[str, Any]]:
+    """Produit une ligne par question; les erreurs restent présentes dans le résultat."""
+    path = cache_path or Path(config.ANSWERS_CACHE_FILE)
+    cache = _read_cache(path) if reuse_cache else {}
+    retrieval_store = store if store is not None else VectorStoreManager()
+    if hasattr(retrieval_store, "load"):
+        retrieval_store.load()
+    model_name = str(getattr(config, "GEMINI_MODEL", "gemini-2.5-flash-lite"))
+    answer_model = llm if llm is not None else GeminiClient(model_name=model_name)
+    rate_limiter = limiter or get_shared_rate_limiter()
+    retries = max(0, int(os.getenv("RAG_EVAL_MAX_RETRIES", "3")))
+    base_delay = max(0.0, float(os.getenv("RAG_EVAL_RETRY_BASE_DELAY_S", "2")))
+    use_pydantic = os.getenv("RAG_EVAL_PYDANTIC_AI", "1").strip().lower() not in {"0", "false", "no"}
+    active_agent = agent
+    if active_agent is None and use_pydantic:
+        try:
+            active_agent = _new_typed_agent(model_name)
+            _LOG.info("Génération typée activée avec Pydantic AI.")
+        except Exception as exc:
+            _LOG.warning(
+                "Création de l’agent Pydantic AI impossible (%s); "
+                "repli vers GeminiClient.generate_content pour toutes les questions.",
+                type(exc).__name__,
+            )
+            active_agent = None
+
+    output: list[dict[str, Any]] = []
+    for item in qa:
+        question = item["question"]
+        reference = item.get("reference", item.get("ground_truth", "")) or ""
+        category = item.get("category", "non_classé") or "non_classé"
+        key = _cache_key(question, category, reference)
+        row: dict[str, Any] = {
+            "key": key,
+            "status": "error",
+            "error": "",
+            "category": category,
+            "question": question,
+            "answer": "",
+            "contexts": [],
+            "reference": reference,
+        }
+        if not question.strip():
+            row["error"] = "ValueError: question vide dans le fichier source."
+            output.append(row)
+            continue
+        if key in cache:
+            saved = cache[key]
+            row.update(
+                status="ok",
+                answer=str(saved.get("answer", "")),
+                contexts=list(saved.get("contexts", [])),
+            )
+            output.append(row)
+            continue
+        try:
+            with span("rag.evaluate_retrieve_answer", question_length=len(question)):
+                retrieved = retrieval_store.search(question, top_k=int(config.SEARCH_K))
+                contexts = [
+                    str(doc.get("text") or doc.get("content") or doc.get("page_content") or "")
+                    for doc in retrieved
+                ]
+                contexts = [context for context in contexts if context.strip()]
+                generated = _generate_answer(
+                    question,
+                    contexts,
+                    model_name,
+                    answer_model,
+                    active_agent,
+                    rate_limiter,
+                    retries,
+                    base_delay,
+                )
+            if not generated["answer"]:
+                raise ValueError("Le modèle a retourné une réponse vide.")
+            row.update(status="ok", answer=generated["answer"], contexts=contexts)
+            cache[key] = {"key": key, "status": "ok", "answer": row["answer"], "contexts": contexts}
+            _write_cache(path, cache)
+        except Exception as exc:
+            row["error"] = _safe_error(exc)
+            _LOG.warning("Échec question %d/%d : %s", len(output) + 1, len(qa), _safe_error(exc))
+        output.append(row)
+    return output
+
+
+def _ragas_embeddings() -> Any:
+    """Expose les embeddings du projet à RAGAS via l'interface LangChain."""
     from langchain_core.embeddings import Embeddings
 
     class ProjectEmbeddings(Embeddings):
@@ -130,73 +404,354 @@ def _ragas_embeddings():
     return ProjectEmbeddings()
 
 
-def evaluate(records: list[dict[str, Any]]):
-    """Run RAGAS metrics with project Gemini judge and configured embeddings."""
+def _create_judge_client() -> Any:
+    """Crée explicitement le juge Gemini avec la signature publique stable du projet."""
+    judge_model = str(
+        getattr(config, "GEMINI_JUDGE_MODEL", getattr(config, "GEMINI_MODEL", "gemini-3.5-flash-lite"))
+    )
+    return create_llm_client(temperature=0, model_name=judge_model)
+
+
+class _RagasErrorCapture(logging.Handler):
+    """Capture les avertissements d’échec internes que RAGAS convertit en NaN."""
+
+    def __init__(self) -> None:
+        super().__init__(level=logging.WARNING)
+        self.errors: list[str] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        message = record.getMessage()
+        if any(token in message.casefold() for token in ("exception", "error", "failed", "job[", "échec")):
+            if record.exc_info and record.exc_info[1]:
+                message = f"{message}: {record.exc_info[1]}"
+            self.errors.append(message[:1000])
+
+
+def _first_ragas_error(result: Any, scores: pd.DataFrame, observed_errors: list[str] | None = None) -> str | None:
+    """Recherche la première exception conservée/loguée par RAGAS pour expliquer ses NaN."""
+    if observed_errors:
+        return observed_errors[0]
+    for column in scores.columns:
+        if "error" in str(column).lower() or "exception" in str(column).lower():
+            for value in scores[column].tolist():
+                if value is not None and not (isinstance(value, float) and pd.isna(value)) and str(value).strip():
+                    return str(value)[:1000]
+    for attr in ("errors", "_errors", "exceptions"):
+        errors = getattr(result, attr, None)
+        if errors:
+            try:
+                for row in errors:
+                    if row:
+                        for value in row.values() if isinstance(row, dict) else row:
+                            if value:
+                                return str(value)[:1000]
+            except (TypeError, AttributeError):
+                return str(errors)[:1000]
+    return None
+
+
+def _validate_evaluation_records(records: list[dict[str, Any]]) -> None:
+    """Refuse les lignes inexploitables avant leur passage à RAGAS."""
+    for index, record in enumerate(records, start=1):
+        missing = [name for name in ("question", "answer", "contexts") if name not in record]
+        if missing:
+            raise ValueError(f"Réponse valide {index}: champs RAGAS absents: {', '.join(missing)}.")
+        if not str(record.get("question") or "").strip() or not str(record.get("answer") or "").strip():
+            raise ValueError(f"Réponse valide {index}: question ou réponse vide.")
+        if not isinstance(record.get("contexts"), (list, tuple)) or not record["contexts"]:
+            raise ValueError(f"Réponse valide {index}: aucun contexte récupéré.")
+
+
+def evaluate(records: list[dict[str, Any]], judge: Any | None = None) -> pd.DataFrame:
+    """Évalue les générations réussies; ContextRecall n'utilise que les références renseignées."""
+    valid = [record for record in records if record.get("status") == "ok"]
+    if not valid:
+        return pd.DataFrame(columns=list(METRICS))
+    _validate_evaluation_records(valid)
     from ragas import EvaluationDataset, evaluate as ragas_evaluate
     from ragas.embeddings import LangchainEmbeddingsWrapper
     from ragas.llms import LangchainLLMWrapper
     from ragas.metrics import AnswerRelevancy, ContextPrecision, ContextRecall, Faithfulness
     try:
+        from ragas.metrics import LLMContextPrecisionWithoutReference
+    except ImportError:
+        LLMContextPrecisionWithoutReference = None
+
+    try:
         from ragas.run_config import RunConfig
     except ImportError:
         from ragas import RunConfig
 
-    judge = create_llm_client(temperature=0, model_name=getattr(config, "GEMINI_JUDGE_MODEL", config.GEMINI_MODEL))
-    dataset = EvaluationDataset.from_list([
-        {key: record.get(key) for key in ("user_input", "response", "retrieved_contexts", "reference")}
-        for record in records
-    ])
-    return ragas_evaluate(
-        dataset=dataset,
-        metrics=[Faithfulness(), AnswerRelevancy(), ContextPrecision(), ContextRecall()],
-        llm=LangchainLLMWrapper(judge),
-        embeddings=LangchainEmbeddingsWrapper(_ragas_embeddings()),
-        run_config=RunConfig(
-            timeout=int(config.RAGAS_TIMEOUT),
-            max_retries=int(config.RAGAS_MAX_RETRIES),
-            max_workers=int(config.RAGAS_MAX_WORKERS),
-        ),
+    judge_model = str(getattr(config, "GEMINI_JUDGE_MODEL", getattr(config, "GEMINI_MODEL", "gemini-2.5-flash-lite")))
+    active_judge = judge if judge is not None else _create_judge_client()
+    llm_wrapper = LangchainLLMWrapper(active_judge)
+    embedding_wrapper = LangchainEmbeddingsWrapper(_ragas_embeddings())
+    run_config = RunConfig(
+        timeout=int(getattr(config, "RAGAS_TIMEOUT", 600)),
+        # Les reprises sont maîtrisées dans l'adaptateur Gemini pour respecter le quota.
+        max_retries=0,
+        max_workers=1,
     )
+
+    def make_dataset(items: list[dict[str, Any]]) -> Any:
+        return EvaluationDataset.from_list(
+            [
+                {
+                    "user_input": record["question"],
+                    "response": record["answer"],
+                    "retrieved_contexts": list(record["contexts"]),
+                    "reference": str(record.get("reference") or ""),
+                }
+                for record in items
+            ]
+        )
+
+    scored = pd.DataFrame(index=range(len(valid)), columns=list(METRICS), dtype="float64")
+    referenced_positions = [i for i, record in enumerate(valid) if str(record.get("reference") or "").strip()]
+    if len(referenced_positions) == len(valid):
+        precision_metric = ContextPrecision()
+        precision_type = "reference"
+    elif LLMContextPrecisionWithoutReference is not None:
+        precision_metric = LLMContextPrecisionWithoutReference()
+        precision_type = "sans référence"
+    else:
+        # Compatibilité avec les versions RAGAS où seule la métrique héritée existe.
+        precision_metric = ContextPrecision()
+        precision_type = "héritée (référence requise)"
+        _LOG.warning("Cette version RAGAS ne propose pas LLMContextPrecisionWithoutReference.")
+    _LOG.info("Métrique context_precision choisie : %s.", precision_type)
+    capture = _RagasErrorCapture()
+    ragas_logger = logging.getLogger("ragas")
+    ragas_logger.addHandler(capture)
+    try:
+        with span("rag.ragas_evaluate", question_count=len(valid), judge_model=judge_model):
+            base_result = ragas_evaluate(
+                dataset=make_dataset(valid),
+                metrics=[Faithfulness(), AnswerRelevancy(), precision_metric],
+                llm=llm_wrapper,
+                embeddings=embedding_wrapper,
+                run_config=run_config,
+            )
+        base_scores = base_result.to_pandas().reset_index(drop=True)
+        if len(base_scores) != len(valid):
+            raise ValueError(f"RAGAS a retourné {len(base_scores)} lignes de base pour {len(valid)} réponses.")
+        score_column = {
+            "faithfulness": ("faithfulness",),
+            "answer_relevancy": ("answer_relevancy",),
+            "context_precision": (
+                "context_precision",
+                "llm_context_precision_without_reference",
+            ),
+        }
+        for metric, candidates in score_column.items():
+            actual_column = next((name for name in candidates if name in base_scores), None)
+            if actual_column is None:
+                raise ValueError(
+                    f"RAGAS n'a pas retourné la métrique attendue '{metric}' "
+                    f"(colonnes possibles : {', '.join(candidates)})."
+                )
+            values = pd.to_numeric(base_scores[actual_column], errors="coerce")
+            if values.notna().sum() == 0:
+                first_error = _first_ragas_error(base_result, base_scores, capture.errors)
+                detail = f" Première erreur RAGAS : {first_error}" if first_error else " RAGAS n'a exposé aucun détail d'exception dans son résultat."
+                raise RuntimeError(f"RAGAS n'a produit aucun score valide pour '{metric}'.{detail}")
+            if values.isna().any():
+                _LOG.warning("RAGAS a produit %d score(s) NaN pour '%s'.", int(values.isna().sum()), metric)
+            scored[metric] = values.to_numpy()
+
+        if referenced_positions:
+            recall_result = ragas_evaluate(
+                dataset=make_dataset([valid[i] for i in referenced_positions]),
+                metrics=[ContextRecall()],
+                llm=llm_wrapper,
+                embeddings=embedding_wrapper,
+                run_config=run_config,
+            )
+            recall_scores = recall_result.to_pandas().reset_index(drop=True)
+            if len(recall_scores) != len(referenced_positions):
+                raise ValueError(
+                    f"RAGAS a retourné {len(recall_scores)} lignes de rappel pour "
+                    f"{len(referenced_positions)} références renseignées."
+                )
+            if "context_recall" not in recall_scores:
+                raise ValueError("RAGAS n'a pas retourné la métrique attendue 'context_recall'.")
+            recall_values = pd.to_numeric(recall_scores["context_recall"], errors="coerce")
+            if recall_values.notna().sum() == 0:
+                first_error = _first_ragas_error(recall_result, recall_scores, capture.errors)
+                detail = f" Première erreur RAGAS : {first_error}" if first_error else " RAGAS n'a exposé aucun détail d'exception dans son résultat."
+                raise RuntimeError(f"RAGAS n'a produit aucun score valide pour 'context_recall'.{detail}")
+            if recall_values.isna().any():
+                _LOG.warning("RAGAS a produit %d score(s) NaN pour 'context_recall'.", int(recall_values.isna().sum()))
+            scored.loc[referenced_positions, "context_recall"] = recall_values.to_numpy()
+        missing_references = len(valid) - len(referenced_positions)
+        if missing_references:
+            _LOG.warning(
+                "context_recall non calculé pour %d réponse(s) sans référence; cellules NaN intentionnelles.",
+                missing_references,
+            )
+    finally:
+        ragas_logger.removeHandler(capture)
+    return scored.reset_index(drop=True)
+
+
+def _write_results(records: list[dict[str, Any]], evaluation: pd.DataFrame) -> tuple[pd.DataFrame, int]:
+    """Assemble les métriques sans perdre les échecs ou les doublons de question."""
+    success_positions = [i for i, record in enumerate(records) if record.get("status") == "ok"]
+    if len(evaluation) != len(success_positions):
+        raise ValueError(
+            f"RAGAS a retourné {len(evaluation)} lignes pour {len(success_positions)} réponses valides."
+        )
+    scores = pd.DataFrame(index=range(len(records)), columns=METRICS, dtype="float64")
+    for metric in METRICS:
+        if metric in evaluation:
+            scores.loc[success_positions, metric] = pd.to_numeric(evaluation[metric], errors="coerce").to_numpy()
+    rows: list[dict[str, Any]] = []
+    for index, record in enumerate(records):
+        row = {
+            "status": record.get("status", "error"),
+            "error": record.get("error", ""),
+            "category": record.get("category", "non_classé"),
+            "question": record.get("question", ""),
+            "answer": record.get("answer", ""),
+            "contexts": json.dumps(record.get("contexts", []), ensure_ascii=False),
+            "reference": record.get("reference", ""),
+        }
+        row.update({metric: scores.at[index, metric] for metric in METRICS})
+        rows.append(row)
+    frame = pd.DataFrame(rows, columns=OUTPUT_COLUMNS)
+    frame["status"] = frame["status"].astype(str)
+    frame["error"] = frame["error"].fillna("").astype(str)
+    out_path = Path(config.SCORES_CSV)
+    category_path = Path(config.CATEGORY_SCORES_CSV)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    category_path.parent.mkdir(parents=True, exist_ok=True)
+    # Une exécution limitée ne détruit ni les scores valides ni les questions hors filtre.
+    if out_path.is_file():
+        try:
+            previous = pd.read_csv(out_path)
+            previous = previous.rename(columns={
+                name: target for name, target in {"user_input": "question", "response": "answer"}.items()
+                if name in previous.columns and target not in previous.columns
+            })
+            if "status" not in previous:
+                previous["status"] = "ok"
+            if "error" not in previous:
+                previous["error"] = ""
+            for column in OUTPUT_COLUMNS:
+                if column not in previous:
+                    previous[column] = "non_classé" if column == "category" else ""
+            previous = previous[OUTPUT_COLUMNS]
+            keys = ["question", "category", "reference"]
+            for data in (previous, frame):
+                for name in keys:
+                    data[name] = data[name].fillna("").astype(str)
+            old_by_key: dict[tuple[str, ...], pd.Series] = {}
+            for _, old_row in previous.iterrows():
+                old_by_key[tuple(old_row[name] for name in keys)] = old_row
+            current_keys: set[tuple[str, ...]] = set()
+            for idx, row in frame.iterrows():
+                key = tuple(row[name] for name in keys)
+                current_keys.add(key)
+                old_row = old_by_key.get(key)
+                if old_row is None or row.get("status") != "ok":
+                    continue
+                for metric in METRICS:
+                    if pd.isna(row[metric]):
+                        old_value = pd.to_numeric(pd.Series([old_row.get(metric)]), errors="coerce").iloc[0]
+                        if pd.notna(old_value):
+                            frame.at[idx, metric] = old_value
+            # Préserver les lignes qui ne font pas partie de cette sélection/categories.
+            untouched = [row for key, row in old_by_key.items() if key not in current_keys]
+            if untouched:
+                frame = pd.concat([frame, pd.DataFrame(untouched).reindex(columns=OUTPUT_COLUMNS)], ignore_index=True)
+            # Ni une ligne échouée courante ni une ancienne ligne échouée conservée
+            # ne doit porter de scores hérités d'une exécution antérieure.
+            frame.loc[frame["status"] != "ok", list(METRICS)] = float("nan")
+        except Exception as exc:
+            _LOG.warning("Scores antérieurs illisibles (%s); la fusion est ignorée.", type(exc).__name__)
+    frame.to_csv(out_path, index=False)
+    category = frame.groupby("category", dropna=False)[list(METRICS)].mean(numeric_only=True).reset_index()
+    category.insert(1, "questions", frame.groupby("category", dropna=False).size().values)
+    category.to_csv(category_path, index=False)
+    nan_count = int(frame[list(METRICS)].isna().sum().sum())
+    return frame, nan_count
+
+
+def _parse_categories(values: Iterable[str] | None) -> set[str] | None:
+    if not values:
+        return None
+    categories = {part.strip().casefold() for value in values for part in value.split(",") if part.strip()}
+    return categories or None
 
 
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--reuse-cache", action="store_true", help="Réutiliser les réponses de answers_cache.jsonl")
     parser.add_argument("--questions", type=Path, default=config.QUESTIONS_FILE)
+    parser.add_argument("--limit", type=int, default=int(getattr(config, "RAGAS_MAX_QUESTIONS", 0)))
     parser.add_argument(
-        "--limit", type=int, default=int(getattr(config, "RAGAS_MAX_QUESTIONS", 0)),
-        help="Limiter les questions (0 = toutes; valeur par défaut configurable via RAGAS_MAX_QUESTIONS).",
+        "--categories", nargs="+", help="Catégories à inclure (séparées par espaces ou virgules)."
     )
+    parser.add_argument("--reuse-cache", action="store_true", help="Réutiliser le cache de réponses existant.")
+    parser.add_argument("--resume", action="store_true", help="Reprendre les générations déjà mises en cache.")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
-
-    questions, has_category = load_qa_dataset(args.questions)
     if args.limit < 0:
         parser.error("--limit doit être positif ou nul")
+    rows = load_qa_dataset(args.questions)
+    selected_categories = _parse_categories(args.categories)
+    if selected_categories:
+        rows = [row for row in rows if row["category"].casefold() in selected_categories]
+        found = {row["category"].casefold() for row in rows}
+        missing = selected_categories - found
+        if missing:
+            _LOG.warning("Catégories absentes du jeu : %s", ", ".join(sorted(missing)))
     if args.limit:
-        questions = questions[:args.limit]
-        _LOG.info("Limite d'évaluation appliquée : %d questions.", len(questions))
-    records = build_ragas_dataset(questions, args.reuse_cache)
-    if not records:
-        raise RuntimeError("Aucun échantillon évaluable; vérifiez l'index, la clé Gemini et le jeu de questions.")
-    Path(config.REPORTS_DIR).mkdir(parents=True, exist_ok=True)
-    pd.DataFrame(records).to_csv(config.RAGAS_INPUT_FILE, index=False)
-    result = evaluate(records)
-    scores = result.to_pandas()
-    if has_category:
-        category_by_question = {record["user_input"]: record.get("category", "non_classé") for record in records}
-        scores["category"] = scores["user_input"].map(category_by_question).fillna("non_classé")
-        numeric_columns = scores.select_dtypes(include="number").columns.tolist()
-        scores.groupby("category")[numeric_columns].mean().reset_index().to_csv(
-            config.CATEGORY_SCORES_CSV, index=False
-        )
-    Path(config.EVALUATION_DIR).mkdir(parents=True, exist_ok=True)
-    scores.to_csv(config.SCORES_CSV, index=False)
-    Path(config.SCORES_JSON).write_text(
-        json.dumps(result.scores, ensure_ascii=False, indent=2), encoding="utf-8"
+        rows = rows[: args.limit]
+    rpm = max(1, int(os.getenv("RAG_JUDGE_RPM", "8")))
+    _LOG.info(
+        "Échantillons sélectionnés : %d. Appels planifiés (ordre de grandeur) : "
+        "%d génération(s) + jusqu’à %d appels juge RAGAS, hors embeddings et cache. "
+        "Débit Gemini global génération/juge : %d/minute.",
+        len(rows), len(rows), 4 * len(rows), rpm,
     )
-    _LOG.info("Évaluation enregistrée : %s et %s", config.SCORES_CSV, config.SCORES_JSON)
-    print(scores.to_string(index=False))
+    records = build_ragas_dataset(rows, reuse_cache=args.reuse_cache or args.resume)
+    generation_successes = sum(record.get("status") == "ok" for record in records)
+    generation_errors = len(records) - generation_successes
+    if not generation_successes:
+        raise RuntimeError(
+            "Aucune génération utilisable. Les erreurs de génération sont détaillées ci-dessus; "
+            "aucun fichier de scores n'a été modifié."
+        )
+    try:
+        # Pré-contrôle distinct; l'échec conserve l'exception réelle et n'écrase aucun score.
+        judge = _create_judge_client()
+    except Exception as exc:
+        message = _safe_error(exc)
+        _LOG.error("Pré-contrôle du juge RAGAS impossible : %s", message)
+        raise RuntimeError(f"Impossible de créer le juge RAGAS ({message}). Aucun score écrit.") from exc
+    try:
+        evaluation = evaluate(records, judge=judge)
+    except Exception as exc:
+        message = _safe_error(exc)
+        _LOG.error("Évaluation RAGAS interrompue; les réponses générées restent en cache : %s", message)
+        raise
+    frame, nan_count = _write_results(records, evaluation)
+    try:
+        Path(config.SCORES_JSON).write_text(
+            json.dumps(frame.to_dict(orient="records"), ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+    except (OSError, TypeError) as exc:
+        _LOG.warning("Export JSON des scores impossible (%s).", type(exc).__name__)
+    _LOG.info(
+        "Lignes conservées : %d; générations réussies : %d; erreurs de génération : %d; "
+        "erreurs d'évaluation : 0.",
+        len(frame), generation_successes, generation_errors,
+    )
+    _LOG.info("Valeurs NaN dans les quatre métriques : %d.", nan_count)
+    _LOG.info("Fichiers produits : %s; %s.", config.SCORES_CSV, config.CATEGORY_SCORES_CSV)
+    print(frame[["status", "category", "question", *METRICS]].to_string(index=False))
+    print(f"\nRésumé : {len(frame)} questions, {nan_count} valeurs NaN sur les métriques.")
 
 
 if __name__ == "__main__":

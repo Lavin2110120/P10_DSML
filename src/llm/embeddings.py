@@ -41,7 +41,11 @@ def _gemini_embeddings(texts: list[str], kind: EmbeddingKind) -> list[list[float
     from src.llm.gemini_client import GeminiClient
 
     task_type = "RETRIEVAL_DOCUMENT" if kind == "passage" else "RETRIEVAL_QUERY"
-    return GeminiClient().get_embeddings(texts, task_type=task_type)
+    return GeminiClient().get_embeddings(
+        texts,
+        task_type=task_type,
+        output_dimensionality=int(config.EMBEDDING_DIM),
+    )
 
 
 def _local_embeddings(texts: list[str], kind: EmbeddingKind) -> list[list[float]]:
