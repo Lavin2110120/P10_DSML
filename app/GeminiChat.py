@@ -1,6 +1,7 @@
 """Application Streamlit RAG avec routage vers les statistiques SQL NBA."""
 from __future__ import annotations
 
+import json
 import logging
 import re
 import sys
@@ -27,6 +28,49 @@ def is_statistical_question(question: str) -> bool:
     return bool(_STATISTICAL_QUESTION.search(question or ""))
 
 
+def _synthesize_sql_answer(question: str, sql_result: dict[str, Any], client: Any | None = None) -> Any:
+    """Explain SQL rows concisely in French; retain the SQL agent's answer on failure."""
+    fallback = sql_result.get("answer", "")
+    if client is None:
+        try:
+            from src.llm.gemini_client import GeminiClient
+
+            client = GeminiClient()
+        except Exception as exc:
+            _LOG.info("Gemini synthesis unavailable; keeping SQL answer (%s)", type(exc).__name__)
+            return fallback
+
+    generate = getattr(client, "generate_content", None)
+    if not callable(generate):
+        return fallback
+
+    prompt = (
+        "Réponds en français à la question d'un entraîneur de basketball. "
+        "Formule une réponse claire, concise et directement utile au terrain, en "
+        "reprenant les valeurs et unités pertinentes. Appuie-toi uniquement sur "
+        "les résultats SQL ci-dessous ; n'invente aucune conclusion. N'inclus pas de SQL.\n"
+        f"Question : {question}\n"
+        f"Réponse SQL existante : {fallback}\n"
+        f"Résultats SQL (référence factuelle) : {json.dumps(sql_result.get('rows', []), ensure_ascii=False, default=str)}"
+    )
+    try:
+        try:
+            response = generate(
+                prompt,
+                system_prompt="Tu es un assistant d'analyse basketball pour entraîneurs. Réponds avec précision et concision.",
+                temperature=0.2,
+            )
+        except TypeError:
+            # Support legacy/injected clients that accept only a prompt.
+            response = generate(prompt)
+        answer = str(response or "").strip()
+        answer = re.sub(r"^```(?:\w+)?\s*|\s*```$", "", answer, flags=re.IGNORECASE).strip()
+        return answer or fallback
+    except Exception as exc:
+        _LOG.info("SQL answer synthesis failed; keeping SQL answer (%s)", type(exc).__name__)
+        return fallback
+
+
 def route_question(
     question: str,
     *,
@@ -35,6 +79,7 @@ def route_question(
     top_k: int | None = None,
     min_score: float | None = None,
     rag_fn: Any | None = None,
+    llm_client: Any | None = None,
 ) -> dict[str, Any]:
     """Return SQL results for usable statistical answers; otherwise use RAG."""
     if is_statistical_question(question) and sql_agent is not None:
@@ -44,7 +89,11 @@ def route_question(
             _LOG.warning("SQL routing failed; falling back to RAG: %s", exc)
             sql_result = {"error": f"{type(exc).__name__}: {exc}", "rows": []}
         if not sql_result.get("error") and sql_result.get("rows"):
-            return {"route": "sql", "sql_result": sql_result, "answer": sql_result.get("answer", "")}
+            # Reuse the SQL agent's initialized LLM when possible; the original SQL
+            # query and rows stay untouched for the UI expander and audit trail.
+            client = llm_client or getattr(sql_agent, "client", None)
+            answer = _synthesize_sql_answer(question, sql_result, client=client)
+            return {"route": "sql", "sql_result": sql_result, "answer": answer}
     if rag_fn is None:
         from src.llm.structured_rag import generate_structured_answer
         rag_fn = generate_structured_answer
