@@ -1,193 +1,150 @@
-# SportSee P10 — Assistant RAG NBA
+# SportSee — Assistant IA hybride RAG + SQL
 
-Prototype d’assistant documentaire pour explorer les archives NBA de SportSee en langage naturel. Ce dépôt correspond au socle technique évalué à la **fin de l’étape 1** du projet OpenClassrooms : ingestion de documents, recherche vectorielle FAISS, génération de réponses avec Gemini et mesure de la baseline avec RAGAS. À ce stade, l’assistant documentaire n’est pas encore un système de questions-réponses SQL intégré.
+Projet OpenClassrooms **P10 Data Scientist** : assistant d’analyse de performance basketball NBA combinant recherche documentaire (RAG) et interrogation de données structurées (SQL/SQLite). Les questions narratives sont traitées à partir du corpus documentaire; les questions statistiques peuvent être dirigées vers la base NBA.
 
-> **Résultats de la baseline.** L’export complet disponible comporte 30 questions et est détaillé dans [`RAPPORT_ETAPE_1_AUDIT_RAG.md`](RAPPORT_ETAPE_1_AUDIT_RAG.md). Les métriques montrent une fidélité élevée (0,9308), mais une pertinence de réponse moyenne faible (0,2324), une précision contextuelle très basse (0,0167) et un rappel contextuel nul. Les observations sur les limites de retrieval et la distinction entre exports sont dans le rapport d’audit.
+> **État de l’évaluation :** les scores RAGAS présentés plus bas proviennent d’un run de 30 questions où `route_used` vaut `rag` pour les 30 réponses. Ils ne démontrent donc pas, à eux seuls, la qualité du parcours SQL hybride.
 
-## Sommaire
-
-- [Contexte et périmètre](#contexte-et-périmètre)
-- [Architecture](#architecture)
-- [Structure du dépôt](#structure-du-dépôt)
-- [Installation et configuration](#installation-et-configuration)
-- [Pipeline de données et indexation](#pipeline-de-données-et-indexation)
-- [Lancer l’assistant](#lancer-lassistant)
-- [Évaluer avec RAGAS](#évaluer-avec-ragas)
-- [Baseline de l’étape 1](#baseline-de-létape-1)
-- [Feuille de route](#feuille-de-route)
-- [Sécurité et limites connues](#sécurité-et-limites-connues)
-
-## Contexte et périmètre
-
-Le besoin métier est de permettre aux entraîneurs et analystes de retrouver des informations dans des documents de basket sans connaître leur emplacement. La difficulté va de la recherche factuelle dans un texte à l’analyse de données tabulaires, aux agrégations et aux demandes mêlant sources textuelles et données structurées.
-
-Le jalon présent couvre le **RAG documentaire** : ingestion de fichiers texte, PDF et Excel, découpage et indexation, recherche des passages pertinents, réponse générée, affichage des sources et évaluation. L’agent SQL et les comparaisons avant/après sont des extensions des étapes suivantes. Le dépôt inclut déjà des briques d’ingestion Excel/SQLite et des cibles de commandes associées, mais elles ne constituent pas une intégration SQL du chat baseline présenté ici.
-
-## Architecture
-
-1. **Ingestion (`src/ingestion/data_loader.py`)** — lecture récursive des `.txt`, `.pdf` et `.xlsx` présents dans `data/raw/`. Extraction du texte PDF par PyMuPDF, avec OCR de secours si disponible; conversion d’une ligne Excel en texte champ-valeur; normalisation et métadonnées de provenance.
-2. **Contrats et découpage (`src/models.py`, `src/ingestion/data_loader.py`)** — validation des documents/chunks avec Pydantic v2; suppression des doublons, regroupement de textes courts par source, puis découpe par caractères avec préférences pour les limites de phrases/mots. Paramètres par défaut : `CHUNK_SIZE=3000`, `CHUNK_OVERLAP=300`.
-3. **Embeddings et index (`src/llm/embeddings.py`, `src/ingestion/indexer.py`, `src/rag/vector_store.py`)** — embeddings via le fournisseur configuré (Gemini par défaut; option E5 local), normalisation des vecteurs et index FAISS `IndexFlatIP` en produit scalaire après normalisation. Index et métadonnées persistés dans `vector_db/`; la cohérence du modèle et de la dimension est contrôlée au chargement. Recherche top-k, 3 par défaut.
-4. **Génération (`src/llm/gemini_client.py`, `src/llm/structured_rag.py`, `app/GeminiChat.py`)** — question et chunks récupérés transmis au client Gemini; instruction de répondre en français et de reconnaître une insuffisance de contexte. Les sources et réponses structurées sont validées avec Pydantic. L’interface Streamlit expose les sources consultées.
-5. **Observabilité (`src/observability.py`)** — spans Logfire facultatifs autour des étapes d’ingestion, embeddings, recherche et évaluation. Le fonctionnement retombe sur un no-op si le SDK n’est pas disponible ou si la configuration échoue; envoi à Logfire si un token est configuré.
-6. **Évaluation (`src/evaluation/evaluate_ragas.py`)** — génération/récupération par question, cache de réponses, limitation et reprises sur quota, puis métriques RAGAS et export des scores individuels et agrégés par catégorie.
-
-### Structure utile
+## Architecture et arborescence
 
 ```text
 .
 ├── app/
-│   ├── GeminiChat.py              # Interface Streamlit du chat RAG
-│   └── GeminiChat_sql.py          # Variante SQL présente dans le dépôt
-├── data/
-│   ├── raw/                       # Documents sources à indexer
-│   ├── processed/                 # Corpus JSON et données dérivées
-│   └── evaluation/                # Questions, caches et résultats RAGAS
-├── database/                      # Schéma et outils de données structurées/SQL
-├── docs/                          # Documentation projet
-├── reports/                       # Rapports et entrées d’évaluation
+│   └── GeminiChat.py                  # Interface de chat Streamlit
+├── database/
+│   ├── load_excel_to_db.py             # Import Excel vers SQLite
+│   ├── sql_tool.py                     # Agent SQL en lecture seule
+│   ├── nba_db_createdb.sql             # DDL du schéma NBA
+│   └── nba.db                          # Base SQLite générée (selon configuration)
 ├── src/
-│   ├── config.py                  # Configuration et chemins
-│   ├── models.py                  # Modèles Pydantic Document, Chunk, RAGAnswer
-│   ├── observability.py           # Traces Logfire facultatives
-│   ├── ssl_bypass.py              # Politique TLS actuelle (voir sécurité)
-│   ├── ingestion/                 # Chargeur et indexeur
-│   ├── llm/                       # Client Gemini, embeddings, RAG structuré
-│   ├── rag/vector_store.py        # Index FAISS et recherche
-│   └── evaluation/evaluate_ragas.py# Évaluation RAGAS
-├── tests/                         # Tests pytest
-├── vector_db/                     # Index FAISS et métadonnées générés
-├── pyproject.toml                 # Dépendances, extras, outils et pytest
-└── Makefile                       # Commandes de développement
+│   ├── config.py                       # Configuration, chemins et variables d’environnement
+│   ├── models.py                       # Modèles de données validés
+│   ├── observability.py                # Instrumentation Logfire facultative
+│   ├── ssl_bypass.py                   # Configuration TLS/Hugging Face
+│   ├── ingestion/
+│   │   ├── data_loader.py              # Ingestion et préparation des documents
+│   │   └── indexer.py                  # Construction de l’index vectoriel
+│   ├── llm/
+│   │   ├── embeddings.py               # Embeddings Gemini ou modèle local
+│   │   ├── gemini_client.py            # Client de génération Gemini
+│   │   └── structured_rag.py            # RAG à sortie structurée
+│   ├── rag/
+│   │   └── vector_store.py             # Recherche et stockage vectoriels FAISS
+│   └── evaluation/
+│       └── evaluate_ragas.py            # Évaluation RAGAS
+├── tests/                              # 21 fichiers de tests (liste ci-dessous)
+├── data/
+│   ├── raw/                            # Sources brutes (PDF, Excel, etc.)
+│   ├── processed/                      # Documents préparés et nba.db
+│   ├── vector_store/                   # Artefacts de l’index vectoriel
+│   └── evaluation/                     # Questions, caches et résultats RAGAS
+├── Makefile
+├── pyproject.toml
+├── requirements.txt
+└── RAPPORT_FINAL_MISE_EN_PLACE_EVALUATION_RAG.md
 ```
 
-Les fichiers dérivés (corpus, index, journaux et résultats d’évaluation) sont produits à l’exécution; les entrées attendues sont à déposer dans `data/raw/` et le jeu d’évaluation est configurable.
+Le module d’import est `database/load_excel_to_db.py` et l’agent SQL est `database/sql_tool.py`. Le fichier DDL du dépôt est `database/nba_db_createdb.sql` (schéma SQL, parfois désigné `schema.sql`); la cible `make db-init` lit ce fichier. La base SQLite générée s’appelle `nba.db`; son chemin par défaut est `data/processed/nba.db`. Les répertoires ou fichiers générés peuvent être absents du dépôt avant le premier traitement.
+
+Les **21 fichiers de tests** :
+`test_app_geminichat.py`, `test_chunking.py`, `test_config.py`, `test_data_loader.py`, `test_embeddings.py`, `test_evaluate_ragas.py`, `test_gemini_client.py`, `test_indexer.py`, `test_indexer_extra.py`, `test_load_excel_to_db.py`, `test_models.py`, `test_observability.py`, `test_observability_extra.py`, `test_ragas_adapters.py`, `test_rag_pipeline.py`, `test_sql_tool.py`, `test_ssl_bypass.py`, `test_ssl_bypass_extra.py`, `test_structured_rag.py`, `test_vector_store.py`, `test_vector_store_extra.py`.
 
 ## Installation et configuration
 
-Prérequis : Python **3.10 ou plus**, GNU Make pour les commandes Makefile, et une clé Gemini valide. Les dépendances principales et leurs versions sont décrites dans `pyproject.toml`.
+Python **3.12+ recommandé** (résultats de tests ci-dessous obtenus avec Python 3.12.8). Le `pyproject.toml` déclare actuellement `requires-python = ">=3.10"`.
 
 ```bash
-# Depuis la racine du dépôt
-python -m venv .venv
-source .venv/bin/activate            # Windows PowerShell : .venv\Scripts\Activate.ps1
+python3.12 -m venv .venv
+# Linux / macOS
+source .venv/bin/activate
+# Windows PowerShell : .venv\Scripts\Activate.ps1
 python -m pip install --upgrade pip
-python -m pip install -e ".[dev]"
+make setup
 ```
 
-Installation des extras consacrés aux utilitaires d’ingestion SQL/Excel, si nécessaires :
+`make setup` installe les dépendances du projet et celles de l’import Excel/SQLite. `make install` installe l’extra de développement (`.[dev]`); `make install-db` installe l’extra base de données (`.[db]`).
 
-```bash
-python -m pip install -e ".[db]"
-# ou les cibles correspondantes du Makefile :
-make install
-make install-db
-```
-
-`make setup` enchaîne `install` et `install-db`. Pour utiliser les commandes Makefile dans un environnement propre, vérifiez que `python` pointe vers le venv activé. `pyproject.toml` déclare `pytest`, Ruff, Black et mypy dans l’extra `dev`.
-
-Créer `.env` à la racine, sans versionner de secrets :
+Créer un fichier `.env` à la racine (ne pas y inscrire de secrets dans Git) :
 
 ```dotenv
-GEMINI_API_KEY=votre_cle_google_genai
-# Variables facultatives — les valeurs suivantes correspondent aux défauts du code :
+# Une seule clé Google suffit; GEMINI_API_KEY prend priorité sur GOOGLE_API_KEY
+GOOGLE_API_KEY=votre_cle_google
+# GEMINI_API_KEY=votre_cle_google
 GEMINI_MODEL=gemini-3.5-flash-lite
 GEMINI_JUDGE_MODEL=gemini-3.5-flash-lite
-EMBEDDING_PROVIDER=gemini
 GEMINI_EMBEDDING_MODEL=gemini-embedding-001
-CHUNK_SIZE=3000
-CHUNK_OVERLAP=300
-TOP_K=3
+EMBEDDING_PROVIDER=gemini
 LOGFIRE_TOKEN=
+
+# Chemins personnalisables, facultatifs
+EXCEL_PATH=data/raw/regular NBA.xlsx
+DATABASE_PATH=data/processed/nba.db
+# DATABASE_URL=sqlite:///data/processed/nba.db
 ```
 
-`GOOGLE_API_KEY` est aussi accepté comme alias de la clé Gemini. En l’absence de `GEMINI_API_KEY`, le code peut lire `GOOGLE_API_KEY`. `LOGFIRE_TOKEN` est facultatif. Ne copiez jamais une clé réelle dans un README, un fichier versionné ou un rapport. D’autres chemins et paramètres (dossiers de données, temporisation et reprise, nombre de workers) sont définis dans `src/config.py` et peuvent être surchargés par variables d’environnement.
+`GEMINI_API_KEY` et `GOOGLE_API_KEY` sont des alias; le code utilise la clé Gemini si les deux sont renseignées. `EMBEDDING_PROVIDER` accepte `gemini` ou `local`; le modèle local par défaut est `intfloat/multilingual-e5-base`. `LOGFIRE_TOKEN` est facultatif. D’autres réglages disponibles comprennent `TOP_K`/`SEARCH_K`, `CHUNK_SIZE`, `CHUNK_OVERLAP`, `RAGAS_MAX_QUESTIONS`, `RAGAS_MAX_WORKERS` et `GEMINI_TIMEOUT`. Les valeurs par défaut sont définies dans `src/config.py`.
 
-Le fournisseur d’embeddings est **Gemini par défaut** (`gemini-embedding-001`, dimension configurée 3072). Le mode `local` est également prévu avec `intfloat/multilingual-e5-base` (dimension 768); un index doit être reconstruit après changement de fournisseur ou de modèle. `make model` propose de télécharger/sauvegarder le modèle E5 local; ce parcours nécessite les dépendances correspondantes, en plus de la configuration de l’application.
+> **Sécurité TLS :** le code actuel active un contournement global de la vérification TLS via `ssl_bypass.py`. C’est un risque de sécurité; ne pas considérer cette configuration adaptée à la production sans la corriger.
 
-## Pipeline de données et indexation
+## Commandes courantes
 
-1. Déposer les sources prises en charge (`.txt`, `.pdf`, `.xlsx`) sous `data/raw/`. Les PDF sont extraits par page; si le texte est absent, le chargeur essaie un OCR facultatif. Les feuilles Excel sont converties en documents ligne par ligne.
-2. Produire le corpus normalisé et construire l’index :
+Exécuter les commandes depuis la racine du dépôt. Les recettes Python du Makefile appellent explicitement `python` ; aucune variable `PYTHON` n’y est définie pour changer cet interpréteur.
 
-   ```bash
-   make data
-   ```
+| Commande | Action (selon le Makefile) |
+|---|---|
+| `make help` | Afficher l’aide et les principales cibles |
+| `make install` | Mettre à niveau pip et installer le projet avec l’extra `dev` |
+| `make install-db` | Mettre à niveau pip/setuptools/wheel et installer l’extra `db` |
+| `make setup` | Enchaîner `install` et `install-db` |
+| `make model` | Télécharger et enregistrer `intfloat/multilingual-e5-base` en CPU |
+| `make data` | Exécuter `src.ingestion.data_loader` puis `src.ingestion.indexer` |
+| `make vectorstore` | Exécuter `src.rag.vector_store` pour (re)construire le vector store FAISS |
+| `make ollama-pull` | Télécharger les modèles Ollama `mistral:7b-instruct` et `qwen2.5:7b-instruct` |
+| `make evaluate` | Exécuter `src.evaluation.evaluate_ragas` |
+| `make app` | Lancer Streamlit avec `app/GeminiChat.py` |
+| `make db-init` | Exécuter `src.ingestion.init_db` pour initialiser la base NBA |
+| `make db-load-dry` | Exécuter l’import Excel avec `--dry-run` |
+| `make db-load` | Exécuter l’import Excel dans la base NBA |
+| `make db-check` | Exécuter `src.ingestion.check_db` pour afficher le nombre de lignes des tables `nba.*` |
+| `make db` | Enchaîner `db-init`, `db-load` et `db-check` |
+| `make sql` | Exécuter `database.sql_tool` |
+| `make test` | Exécuter pytest sur `tests/` avec couverture de `src` |
+| `make lint` | Vérifier Ruff, Black (`--check`) et mypy |
+| `make format` | Formater `src`, `app` et `tests` avec Black (longueur de ligne 100) |
+| `make lock` | Exécuter pip-compile et écrire `requirements-lock.txt` |
+| `make clean` | Supprimer les caches Python/pytest/mypy/ruff et la couverture |
+| `make all` | Enchaîner `install`, `data`, `vectorstore` et `test` |
 
-   La cible appelle le chargeur puis l’indexeur. Celui-ci valide chaque document/chunk, applique les paramètres de découpage, calcule ou réutilise les embeddings en cache, puis écrit l’index FAISS et ses métadonnées. Le cache d’embeddings permet de reprendre une indexation interrompue par des quotas.
+Pour une première exécution typique : configurer `.env`, déposer les sources attendues dans `data/raw/`, puis lancer `make data`, `make db` si l’analyse SQL est nécessaire, et `make app`. `make evaluate` appelle les services configurés et peut consommer des quotas API.
 
-3. Pour reconstruire uniquement le store (selon le sous-commandeur disponible dans le projet) :
+## Tests et qualité
 
-   ```bash
-   make vectorstore
-   ```
+Dernière exécution rapportée : **123 tests passés (100 %)** avec `pytest tests/ --cov=src --cov-report=term-missing`, sous **Python 3.12.8**. La couverture globale de `src/` est de **89 %** (**1 903 statements**, **218 manquants**).
 
-Les fichiers attendus par défaut comprennent `data/processed/documents.json`, `vector_db/faiss_index.bin` et `vector_db/metadata.json`. Ne réutilisez pas un index d’un modèle d’embedding différent : le code compare le modèle et la dimension au chargement.
+| Module | Couverture |
+|---|---:|
+| `src/llm/structured_rag.py` | 100 % |
+| `src/models.py` | 97 % |
+| `src/config.py` | 96 % |
+| `src/evaluation/evaluate_ragas.py` | 95 % |
+| `src/rag/vector_store.py` | 91 % |
+| `src/llm/embeddings.py` | 87 % |
+| `src/ingestion/data_loader.py` | 85 % |
+| `src/ssl_bypass.py` | 80 % |
+| `src/llm/gemini_client.py` | 79 % |
+| `src/ingestion/indexer.py` | 78 % |
+| `src/observability.py` | 78 % |
 
-## Lancer l’assistant
+Relancer localement avec `make test`. Les chiffres ci-dessus sont les résultats de la dernière exécution communiquée; ils ne représentent pas un test exécuté au moment de la lecture de ce README.
 
-Après configuration de `.env` et construction/présence d’un index compatible :
+## Synthèse de l’évaluation RAGAS
 
-```bash
-make app
-# équivalent :
-python -m streamlit run app/GeminiChat.py
-```
+Comparaison Avant/Après sur **30 questions**; **0 NaN** pour chacune des quatre métriques dans les résultats évalués. Les valeurs sont les moyennes rapportées dans l’audit.
 
-L’application affiche le chat RAG, conserve les échanges de session et présente les sources récupérées. Pour les tests et contrôles de qualité du dépôt :
-
-```bash
-make test
-make lint
-```
-
-## Évaluer avec RAGAS
-
-Le jeu d’évaluation CSV doit comporter au minimum `question`; le chargeur prend `ground_truth_expected` (ou les alias `ground_truth`/`reference`) et la catégorie en option. Le fichier par défaut est `data/evaluation/questions_metier.csv`.
-
-```bash
-make evaluate
-# équivalent :
-python -m src.evaluation.evaluate_ragas
-
-# options de diagnostic/sous-ensemble du script :
-python -m src.evaluation.evaluate_ragas --help
-python -m src.evaluation.evaluate_ragas --categories simple complexe
-python -m src.evaluation.evaluate_ragas --limit 5 --resume
-```
-
-Les quatre métriques exportées sont `faithfulness`, `answer_relevancy`, `context_precision` et `context_recall`. Le script produit un CSV par question et un export agrégé par catégorie dans `data/evaluation/`, conserve les lignes en erreur et gère cache/reprise. Pour une comparaison reproductible, consigner aussi le corpus/index, les versions de bibliothèques, les modèles réellement actifs, les paramètres top-k et les références. Le détail et les réserves sur les exports livrés sont dans le [rapport d’audit](RAPPORT_ETAPE_1_AUDIT_RAG.md).
-
-## Baseline de l’étape 1
-
-Les nombres ci-dessous proviennent de l’export complet `ragas_scores(1).csv` (30 lignes, 30 statuts `ok`), recoupé avec `ragas_scores_par_categorie.csv`. Les données brutes et l’explication des écarts d’exports figurent dans le rapport d’audit.
-
-| Mesure | Moyenne | Médiane |
+| Métrique | Avant | Après |
 |---|---:|---:|
-| Faithfulness | 0,9308 | 1,0000 |
-| Answer relevancy | 0,2324 | 0,0000 |
-| Context precision | 0,0167 | 0,0000 |
-| Context recall | 0,0000 | 0,0000 |
+| Fidélité (`faithfulness`) | 0,9308 | 0,9017 |
+| Pertinence de réponse (`answer_relevancy`) | 0,2324 | 0,2624 |
+| Précision contextuelle (`context_precision`) | 0,0167 | 0,0000 |
+| Rappel contextuel (`context_recall`) | 0,0000 | 0,0000 |
 
-La fidélité élevée doit être lue avec prudence : beaucoup de réponses s’abstiennent correctement lorsque le contexte manque, tandis que les métriques de pertinence des réponses et de récupération sont faibles. Les contextes observés sont fréquemment des lignes Excel/statistiques sans les commentaires ou passages Reddit attendus.
-
-## Feuille de route
-
-### Étape 2 — Données structurées et SQL
-
-- Fiabiliser l’ingestion Excel vers un schéma tabulaire/SQLite contrôlé par Pydantic et conserver les rejets de validation.
-- Connecter le SQL Tool à l’assistant avec routage explicite entre recherche documentaire et requête structurée, garde-fous et explication des résultats.
-- Améliorer le traitement Excel : types, noms métier des colonnes, dictionnaire de données, filtres et agrégations déterministes.
-- Réexaminer l’indexation documentaire, les métadonnées de sources et l’ordre des chunks; mesurer les changements avant de les généraliser.
-
-### Étape 3 — Évaluation avant/après
-
-- Rejouer le même jeu de questions et conserver les références, le protocole, les modèles et paramètres.
-- Comparer baseline RAG et système RAG+SQL par catégorie et par capacité (retrieval, abstention, calcul, exactitude numérique).
-- Ajouter vérification manuelle et tests déterministes SQL; analyser les erreurs et présenter une comparaison avant/après sans confondre un score de fidélité avec l’exactitude métier.
-
-## Sécurité et limites connues
-
-`src/ssl_bypass.py` est présent et désactive globalement la vérification TLS pour plusieurs clients HTTP; `config.py` active explicitement cette politique. C’est une faiblesse de sécurité importante (risque d’interception des échanges), à réserver à un environnement contrôlé et à remplacer par une configuration de certificats valide avant tout déploiement. Garder les secrets dans `.env`, hors contrôle de version.
-
-Le prototype reste dépendant d’un service Gemini et de son quota; l’indexation/la génération peuvent être retardées par des erreurs transitoires. Enfin, un score RAGAS ne suffit pas à établir l’exactitude opérationnelle : examiner les sources, références et erreurs par cas d’usage.
+La pertinence moyenne progresse légèrement, mais les mesures de récupération restent nulles après et la fidélité recule. **`route_used` est resté `rag` pendant le run évalué** : ces résultats mesurent le parcours documentaire et ne valident pas le chemin SQL. Plusieurs réponses numériques doivent également être vérifiées par rapport aux données de référence. Pour la méthodologie, les résultats par catégorie, exemples, limites et recommandations, consulter l’audit complet [`RAPPORT_FINAL_MISE_EN_PLACE_EVALUATION_RAG.md`](RAPPORT_FINAL_MISE_EN_PLACE_EVALUATION_RAG.md).

@@ -2,10 +2,11 @@
 from __future__ import annotations
 
 import inspect
-import json
 import logging
 import os
 from typing import Any
+
+from pydantic import BaseModel, Field
 
 from src import config
 from src.models import Chunk, RAGAnswer
@@ -15,11 +16,19 @@ from src.rag.vector_store import VectorStoreManager
 _LOG = logging.getLogger(__name__)
 SYSTEM_PROMPT = (
     "Tu es un assistant RAG. Réponds en français et uniquement à partir du contexte fourni. "
-    "N'invente aucun fait ni aucune source. Retourne un objet RAGAnswer valide : answer doit être "
-    "une réponse concise, sources doit reprendre les sources fournies, grounded doit être vrai, "
-    "abstained doit être faux. Si le contexte ne permet pas de répondre, dis-le clairement."
+    "N'invente aucun fait ni aucune source. Retourne une réponse concise dans le champ answer "
+    "et un score de confiance optionnel entre 0 et 1 dans confidence. "
+    "Si le contexte ne permet pas de répondre, dis-le clairement."
 )
 ABSTENTION_MESSAGE = "Je ne dispose pas d’informations suffisamment pertinentes pour répondre à cette question."
+
+
+class _GeneratedAnswer(BaseModel):
+    """Sortie structurée légère attendue du LLM."""
+
+    answer: str = Field(..., description="Réponse concise en français basée uniquement sur le contexte.")
+    confidence: float | None = Field(default=None, ge=0.0, le=1.0)
+
 
 _agent: Any | None = None
 _agent_model_key: tuple[str, str] | None = None
@@ -34,6 +43,7 @@ def _instrument_pydantic_ai() -> None:
     try:
         configure_observability()
         import logfire
+
         logfire.instrument_pydantic_ai()
         _logfire_instrumented = True
     except Exception as exc:  # optional observability must never disable answering
@@ -46,17 +56,19 @@ def _get_agent() -> Any:
     try:
         from pydantic_ai import Agent
     except ImportError as exc:
-        raise ImportError("Installez pydantic-ai (déclaré dans pyproject.toml) pour utiliser le RAG structuré.") from exc
+        raise ImportError(
+            "Installez pydantic-ai (déclaré dans pyproject.toml) pour utiliser le RAG structuré."
+        ) from exc
 
     model_name = str(getattr(config, "GEMINI_MODEL", getattr(config, "GENERATION_MODEL", "gemini-2.5-flash")))
-    model_id = model_name if ":" in model_name else f"google-gla:{model_name}"
+    model_id = model_name if ":" in model_name else f"google:{model_name}"
     api_key = config.GEMINI_API_KEY or config.GOOGLE_API_KEY
     if not api_key:
         raise ValueError("GEMINI_API_KEY (ou GOOGLE_API_KEY) doit être définie pour utiliser Gemini.")
     key = (model_id, str(api_key))
     if _agent is not None and _agent_model_key == key:
         return _agent
-    # google-gla reads GOOGLE_API_KEY; project config also accepts GEMINI_API_KEY.
+    # google reads GOOGLE_API_KEY; project config also accepts GEMINI_API_KEY.
     os.environ.setdefault("GOOGLE_API_KEY", str(api_key))
 
     _instrument_pydantic_ai()
@@ -67,12 +79,12 @@ def _get_agent() -> Any:
         parameters = {}
     output_kw = "output_type" if "output_type" in parameters else "result_type"
     try:
-        _agent = Agent(model_id, **{output_kw: RAGAnswer, "system_prompt": SYSTEM_PROMPT})
+        _agent = Agent(model_id, **{output_kw: _GeneratedAnswer, "system_prompt": SYSTEM_PROMPT, "retries": 2})
     except TypeError:
         # Compatibility for callable/signature wrappers which do not expose the
         # constructor's parameters through inspect.signature.
         alternate_kw = "result_type" if output_kw == "output_type" else "output_type"
-        _agent = Agent(model_id, **{alternate_kw: RAGAnswer, "system_prompt": SYSTEM_PROMPT})
+        _agent = Agent(model_id, **{alternate_kw: _GeneratedAnswer, "system_prompt": SYSTEM_PROMPT, "retries": 2})
     _agent_model_key = key
     return _agent
 
@@ -100,12 +112,14 @@ def _render_context(chunks: list[Chunk]) -> str:
     return "\n\n---\n\n".join(blocks)
 
 
-def _result_output(result: Any) -> RAGAnswer:
+def _result_output(result: Any) -> _GeneratedAnswer | RAGAnswer:
     """Extract and validate output for both current and older Pydantic AI results."""
     output = getattr(result, "output", None)
     if output is None:
         output = getattr(result, "data", result)
-    return output if isinstance(output, RAGAnswer) else RAGAnswer.model_validate(output)
+    if isinstance(output, (_GeneratedAnswer, RAGAnswer)):
+        return output
+    return _GeneratedAnswer.model_validate(output)
 
 
 def generate_structured_answer(
@@ -125,7 +139,7 @@ def generate_structured_answer(
     ``context``/``sources`` and ``client`` remain accepted for compatibility with
     earlier evaluation callers. Gemini credentials are read from GEMINI_API_KEY
     (or its GOOGLE_API_KEY alias); pydantic-ai's Google integration also accepts
-    GOOGLE_API_KEY. The provider model is ``google-gla:<GEMINI_MODEL>``.
+    GOOGLE_API_KEY. The provider model is ``google:<GEMINI_MODEL>``.
     """
     if sources is None:
         store = vector_store or VectorStoreManager()
@@ -147,14 +161,14 @@ def generate_structured_answer(
         raw = str(client.generate_content(message, system_prompt=SYSTEM_PROMPT) or "")
         return RAGAnswer(answer=raw.strip() or ABSTENTION_MESSAGE, sources=valid_sources, grounded=True, abstained=False)
 
-    source_payload = [source.model_dump(mode="json") for source in valid_sources]
-    request = (
-        f"Question : {prompt}\n\nContexte documentaire :\n{usable_context}\n\n"
-        "Sources autorisées (reprends-les dans le champ sources sans en inventer) :\n"
-        f"{json.dumps(source_payload, ensure_ascii=False)}"
-    )
+    request = f"Question : {prompt}\n\nContexte documentaire :\n{usable_context}"
     generated = _result_output(_get_agent().run_sync(request))
     # The retrieved records, not model-generated citations, are authoritative.
     answer_text = generated.answer.strip() or ABSTENTION_MESSAGE
-    return RAGAnswer(answer=answer_text, sources=valid_sources, grounded=True, abstained=False,
-                     confidence=generated.confidence)
+    return RAGAnswer(
+        answer=answer_text,
+        sources=valid_sources,
+        grounded=True,
+        abstained=False,
+        confidence=generated.confidence,
+    )

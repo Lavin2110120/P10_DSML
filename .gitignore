@@ -42,13 +42,11 @@ logs/
 *.swp
 *.swo
 *~
-app/GeminiChat_sql.py
 arborescenceP10.txt
 
 # Données : on ignore tout data/* SAUF les fichiers bruts fournis (data/raw/)
 data/*
 !data/raw/
-database/
 
 # Bases de données locales
 *.db
@@ -58,6 +56,8 @@ database/
 # Vector store et modèles téléchargés
 vector_db/
 models/
+logs/
+docs/
 
 # Rapports / sorties générés par l'agent
 reports/
@@ -69,7 +69,6 @@ outputs/
 .mypy_cache/
 htmlcov/
 .coverage
-coverage.xml
 
 # Jupyter
 .ipynb_checkpoints

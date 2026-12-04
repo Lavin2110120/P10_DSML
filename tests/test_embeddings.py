@@ -25,10 +25,13 @@ def test_gemini_routes_task_and_validates_dimensions(monkeypatch):
     monkeypatch.setattr(config,'GEMINI_API_KEY','key')
     seen={}
     class Client:
-        def get_embeddings(self,texts,task_type,output_dimensionality): seen['task']=task_type; seen['dim']=output_dimensionality; return [[1,2] for _ in texts]
+        def get_embeddings(self, texts, **kwargs):
+            seen['texts'] = texts
+            seen.update(kwargs)
+            return [[1, 2] for _ in texts]
     monkeypatch.setattr('src.llm.gemini_client.GeminiClient',Client)
     assert embeddings.get_embeddings(['q'],kind='query')==[[1,2]]
-    assert seen == {'task':'RETRIEVAL_QUERY','dim':2}
+    assert seen == {'texts': ['q'], 'task_type': 'RETRIEVAL_QUERY', 'output_dimensionality': 2}
     with pytest.raises(ValueError):
         monkeypatch.setattr(embeddings,'_gemini_embeddings',lambda *a:[[1]])
         embeddings.get_embeddings(['q'])
