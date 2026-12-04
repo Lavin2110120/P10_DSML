@@ -266,40 +266,46 @@ def _new_typed_agent(model_name: str) -> Any:
 
 
 _STATISTICAL_RE = re.compile(
-    r"\b(?:combien|nombre|total|moyenne|maximum|minimum|meilleur(?:s)?|"
-    r"plus de|moins de|points?|rebonds?|passes?|matchs?|victoires?|"
-    r"statistiques?|stats?|classement|top\s*\d+|pourcentage|score|"
-    r"saison\s+\d{4}\s*[-–/]\s*\d{2,4})\b|\b\d+\s*(?:points?|matchs?)\b",
+    r"\b(?:combien|nombre|total|moyenne|maximum|minimum|meilleur(?:e|es|s)?|"
+    r"plus de|moins de|points?|rebonds?|passes?(?: décisives?)?|matchs?|"
+    r"victoires?|statistiques?|stats?|classement|top(?:\s*\d+)?|pourcentage|"
+    r"score|moyenne|somme|taux|efficacité|quantité|combien de)\b|"
+    r"(?<!\w)(?:3p\s*%|rts|ts\s*%|ast|blk|stl|tov|pts|reb|gp|3pa)(?!\w)|"
+    r"\b\d+\s*(?:points?|pts|rebonds?|reb|matchs?|victoires?)\b|"
+    r"\b(?:saison\s+\d{4}\s*[-–/]\s*\d{2,4})\b",
     re.IGNORECASE,
 )
 _QUALITATIVE_RE = re.compile(
     r"\b(?:pourquoi|comment|analyse|explique|expliquer|avis|opinion|"
-    r"narratif|narrative|contexte|discussion|forum|raisons?|compare|"
-    r"interpr(?:ète|eter|étation)|impact|évolution)\b",
+    r"narratif|narrative|contexte|discussion|forum|raisons?|compare|comparer|"
+    r"interpr(?:ète|eter|étation)|impact|évolution|critique|nuance|conséquence|"
+    r"étonnant|faiblesse|plafond|besoin|besoins|décrit|décrivent|marqué|"
+    r"impressionné|impressionnante|impressionnant)\b",
     re.IGNORECASE,
 )
 
 
 def classify_route(question: str, category: str = "", mode: str = "hybrid") -> str:
-    """Choisit sql/rag/hybrid. Les catégories mixte/hybride imposent les deux voies."""
-    selected_mode = str(mode or "rag").casefold()
-    if selected_mode not in {"rag", "hybrid"}:
-        raise ValueError("mode doit être 'rag' ou 'hybrid'.")
+    """Choisit sql/rag/hybrid à partir de l'intention, des indices statistiques et de la catégorie."""
+    selected_mode = str(mode or "hybrid").casefold()
+    if selected_mode not in {"rag", "sql", "hybrid"}:
+        raise ValueError("mode doit être 'rag', 'sql' ou 'hybrid'.")
     if selected_mode == "rag":
         return "rag"
+    if selected_mode == "sql":
+        return "sql"
     normalized_category = re.sub(r"[^a-zà-ÿ]+", "_", str(category).casefold()).strip("_")
     if normalized_category in {"hybride", "hybrid", "mixte", "mixed", "numerique_et_narratif"} or any(
         token in normalized_category for token in ("hybr", "mixte", "mixed")
     ):
         return "hybrid"
-    if normalized_category in {"numerique", "numeric", "statistique", "statistiques", "sql"}:
+    if normalized_category in {"numerique", "numeric", "statistique", "statistiques", "sql", "hors_périmètre_numérique"} or "hors_périmètre" in normalized_category:
         return "sql"
     statistical = bool(_STATISTICAL_RE.search(question or ""))
     qualitative = bool(_QUALITATIVE_RE.search(question or ""))
     if statistical and qualitative:
         return "hybrid"
     return "sql" if statistical else "rag"
-
 
 def format_sql_context(sql: str, rows: Any, error: str | None = None) -> str:
     """Sérialise lisiblement la requête et ses résultats pour les contextes RAGAS."""
@@ -859,8 +865,8 @@ def _parse_categories(values: Iterable[str] | None) -> set[str] | None:
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--questions", type=Path, default=config.QUESTIONS_FILE)
-    parser.add_argument("--mode", choices=("rag", "hybrid"), default="rag",
-                        help="Mode rag historique (défaut) ou routage hybride SQL+RAG.")
+    parser.add_argument("--mode", choices=("rag", "sql", "hybrid"), default="hybrid",
+                        help="Mode rag, sql ou routage hybride SQL+RAG (défaut: hybrid).")
     parser.add_argument("--db", type=Path, default=Path("data/processed/nba.db"),
                         help="Fichier SQLite NBA utilisé en mode hybrid (défaut: data/processed/nba.db).")
     parser.add_argument("--compare", type=Path, help="JSON baseline (export de scores ou résumé) à comparer.")
@@ -891,7 +897,7 @@ def main(argv: list[str] | None = None) -> None:
         "Débit Gemini global génération/juge : %d/minute.",
         len(rows), len(rows), 4 * len(rows), rpm,
     )
-    if args.mode == "hybrid":
+    if args.mode in {"hybrid", "sql"}:
         records = build_ragas_dataset(rows, reuse_cache=args.reuse_cache or args.resume,
                                       mode=args.mode, database=args.db)
     else:

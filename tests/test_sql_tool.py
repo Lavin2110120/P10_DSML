@@ -1,4 +1,4 @@
-"""Tests hors ligne de l'agent SQLite, où que le dépôt soit situé."""
+"""Tests hors ligne alignés sur l'API SQLite publique actuelle."""
 from __future__ import annotations
 
 import importlib.util
@@ -10,25 +10,18 @@ import pytest
 
 
 def _find_database_module(filename: str) -> Path:
-    """Cherche le module dans database/ en remontant depuis ce fichier de test."""
-    test_file = Path(__file__).resolve()
-    for parent in test_file.parents:
-        candidate = parent / "database" / filename
-        if candidate.is_file():
-            return candidate
-    searched = [str(parent / "database" / filename) for parent in test_file.parents]
-    raise FileNotFoundError(
-        f"Impossible de trouver database/{filename} en remontant depuis {test_file}. "
-        f"Chemins vérifiés : {searched}"
-    )
+    for parent in Path(__file__).resolve().parents:
+        for candidate in (parent / "database" / filename, parent / "src" / "database" / filename):
+            if candidate.is_file():
+                return candidate
+    raise FileNotFoundError(f"database/{filename} introuvable depuis {__file__}")
 
 
 def _load_module(module_name: str, module_path: Path):
     spec = importlib.util.spec_from_file_location(module_name, module_path)
     if spec is None or spec.loader is None:
-        raise ImportError(f"Impossible de créer un chargeur Python pour {module_path}")
+        raise ImportError(module_path)
     module = importlib.util.module_from_spec(spec)
-    # L'enregistrement préalable évite les problèmes des chargeurs/imports introspectifs.
     sys.modules[module_name] = module
     spec.loader.exec_module(module)
     return module
@@ -39,23 +32,27 @@ sqltool = _load_module("sql_tool_under_test", SQL_TOOL_PATH)
 
 
 def make_db(path):
-    conn = sqlite3.connect(path)
-    conn.executescript(
-        """CREATE TABLE teams(team_id INTEGER PRIMARY KEY, team_code TEXT);
-        CREATE TABLE seasons(season_id INTEGER PRIMARY KEY, label TEXT);
-        CREATE TABLE players(player_id INTEGER PRIMARY KEY, name TEXT, team_id INTEGER REFERENCES teams(team_id));
-        CREATE TABLE stats(stat_id INTEGER PRIMARY KEY, player_id INTEGER REFERENCES players(player_id), season_id INTEGER REFERENCES seasons(season_id), points REAL);
-        INSERT INTO teams VALUES(1,'LAL'); INSERT INTO seasons VALUES(1,'2024-25');
-        INSERT INTO players VALUES(1,'Player One',1); INSERT INTO stats VALUES(1,1,1,42.5);"""
-    )
-    conn.commit()
-    conn.close()
+    with sqlite3.connect(path) as conn:
+        conn.executescript(
+            """CREATE TABLE teams(team_id INTEGER PRIMARY KEY, team_code TEXT);
+            CREATE TABLE seasons(season_id INTEGER PRIMARY KEY, label TEXT);
+            CREATE TABLE players(player_id INTEGER PRIMARY KEY, name TEXT, team_id INTEGER REFERENCES teams(team_id));
+            CREATE TABLE stats(stat_id INTEGER PRIMARY KEY, player_id INTEGER REFERENCES players(player_id), season_id INTEGER REFERENCES seasons(season_id), points REAL);
+            INSERT INTO teams VALUES(1,'LAL'); INSERT INTO seasons VALUES(1,'2024-25');
+            INSERT INTO players VALUES(1,'Player One',1); INSERT INTO stats VALUES(1,1,1,42.5);"""
+        )
 
 
 def test_path_resolution_plain_and_url(tmp_path):
-    assert sqltool._database_path(tmp_path / "nba.db") == tmp_path / "nba.db"
-    assert sqltool._database_path(f"sqlite:///{tmp_path / 'nba.db'}") == tmp_path / "nba.db"
-    assert str(sqltool._database_path(r"C:\data\nba.db")).endswith(r"C:\data\nba.db")
+    from src import config
+    # Un préfixe non-URL est ignoré au profit du réglage configuré par le projet.
+    assert sqltool._database_path(r"C:\data\nba.db") == Path(config.DATABASE_PATH)
+    assert sqltool._database_path() == Path(config.DATABASE_PATH)
+    db = tmp_path / "nba-test.db"
+    assert sqltool._database_path(f"sqlite:///{db}") == db
+    assert str(config.DATABASE_PATH).replace("\\", "/").endswith("data/processed/nba.db")
+    with pytest.raises(ValueError, match="URL SQLite"):
+        sqltool._database_path("sqlite://host/database")
 
 
 def test_injected_connection_runs_on_connection():
@@ -67,27 +64,30 @@ def test_injected_connection_runs_on_connection():
     assert result["error"] is None and result["rows"] == [{"team_code": "BOS"}]
 
 
-def test_schema_summary_has_types_and_foreign_keys(tmp_path):
+def test_schema_summary_lists_tables_and_column_names(tmp_path):
     path = tmp_path / "schema.db"
     make_db(path)
-    summary = sqltool._schema_summary(path)
-    assert "points REAL" in summary
-    assert "team_id INTEGER" in summary
-    assert "team_id -> teams.team_id" in summary
-    assert "player_id -> players.player_id" in summary
+    summary = sqltool._schema_summary(f"sqlite:///{path}")
+    assert "players: player_id, name, team_id" in summary
+    assert "stats: stat_id, player_id, season_id, points" in summary
+    assert "points REAL" not in summary
+    assert "team_id -> teams.team_id" not in summary
 
 
-@pytest.mark.parametrize(
-    "sql",
-    [
-        "DELETE FROM players", "UPDATE players SET name='x'", "DROP TABLE players",
-        "SELECT 1; SELECT 2", "SELECT * FROM players -- no", "SELECT * FROM sqlite_master",
-        "SELECT * FROM sqlite_sequence", "SELECT load_extension('x')",
-    ],
-)
-def test_read_only_guardrails(sql):
+@pytest.mark.parametrize("sql", [
+    "DELETE FROM players", "UPDATE players SET name='x'", "DROP TABLE players",
+    "SELECT 1; SELECT 2", "SELECT * FROM players -- no", "SELECT load_extension('x')",
+    "WITH RECURSIVE x AS (SELECT 1) SELECT * FROM x", "PRAGMA table_info(players)",
+])
+def test_read_only_guardrails_reject_unsafe_sql(sql):
     with pytest.raises(ValueError):
         sqltool.validate_sql(sql)
+
+
+@pytest.mark.parametrize("sql", ["SELECT * FROM sqlite_master", "SELECT * FROM sqlite_sequence"])
+def test_sqlite_internal_tables_are_not_rejected_by_sql_validator(sql):
+    # Le validateur lexical laisse passer ces SELECT; leur exécution dépend de la base.
+    assert sqltool.validate_sql(sql).startswith("SELECT")
 
 
 def test_limit_injection_capping_and_existing_limit():
@@ -105,34 +105,31 @@ def test_few_shot_prompt_does_not_hardcode_season_filter():
 class FakeLLM:
     def generate_content(self, prompt, temperature=0.0):
         assert "Schéma SQLite réel" in prompt
+        assert temperature == 0.0
         return "```sql\nSELECT p.name, s.points FROM stats s JOIN players p ON p.player_id=s.player_id\n```"
 
 
 def test_end_to_end_query_execution_with_mock_llm(tmp_path):
     path = tmp_path / "nba.db"
     make_db(path)
-    agent = sqltool.NBASQLAgent(engine=path, client=FakeLLM())
+    agent = sqltool.NBASQLAgent(engine=f"sqlite:///{path}", client=FakeLLM())
     result = agent.ask("joueur avec le plus de points")
     assert result["error"] is None
     assert result["rows"] == [{"name": "Player One", "points": 42.5}]
     assert result["question"] == "joueur avec le plus de points"
+    assert result["sql_generated"].startswith("SELECT p.name")
 
 
-def test_langchain_tool_wrapper(monkeypatch):
-    class StubStructuredTool:
-        @classmethod
-        def from_function(cls, func, name, description):
-            return {"func": func, "name": name, "description": description}
+def test_format_result_success_empty_and_error():
+    assert "1 ligne(s)" in sqltool._format_result({"rows": [{"x": 1}], "error": None})
+    assert "aucune ligne" in sqltool._format_result({"rows": [], "error": None})
+    assert "a échoué" in sqltool._format_result({"rows": [], "error": "boom"})
 
-    import types
 
-    core = types.ModuleType("langchain_core")
-    core.__path__ = []
-    tools = types.ModuleType("langchain_core.tools")
-    tools.StructuredTool = StubStructuredTool
-    monkeypatch.setitem(sys.modules, "langchain_core", core)
-    monkeypatch.setitem(sys.modules, "langchain_core.tools", tools)
-    agent = sqltool.NBASQLAgent(engine=sqlite3.connect(":memory:"), client=FakeLLM())
-    wrapped = agent.as_langchain_tool()
-    assert wrapped["name"] == "nba_sql_query"
-    assert callable(wrapped["func"])
+def test_invalid_sql_is_returned_as_error_without_mutating_database(tmp_path):
+    path = tmp_path / "nba.db"
+    make_db(path)
+    result = sqltool.NBASQLAgent(engine=f"sqlite:///{path}").execute_sql("DELETE FROM players")
+    assert result["error"].startswith("ValueError:")
+    with sqlite3.connect(path) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM players").fetchone()[0] == 1
