@@ -1,12 +1,12 @@
-# Makefile — P10 DSML (RAG Mistral + Agent SQL NBA/PostgreSQL)
+# Makefile — P10 DSML (RAG Mistral + Agent SQL NBA/SQLite)
 # Utilise GNU make ; s'assurer que python, pip et pytest sont dans le PATH.
 
-.PHONY: help install install-db setup model data vectorstore db db-init db-load db-load-dry db-check sql test evaluate app lint format lock clean all
+.PHONY: help install install-db setup model data vectorstore ollama-pull db db-load sql test evaluate app lint format lock clean all
 
 help:
 	@echo "=== P10 DSML - Commandes disponibles ==="
 	@echo "  make install      - Installer le projet + dépendances dev"
-	@echo "  make install-db   - Installer les dépendances PostgreSQL (sqlalchemy, psycopg2)"
+	@echo "  make install-db   - Installer les dépendances pour l’ingestion Excel vers SQLite"
 	@echo "  make setup        - install + install-db"
 	@echo "  make model        - Télécharger le modèle local multilingual-e5-base"
 	@echo "--- Pipeline RAG (hérité) ---"
@@ -14,13 +14,10 @@ help:
 	@echo "  make vectorstore  - (Re)construire le vector store FAISS"
 	@echo "  make evaluate     - Évaluer le RAG avec RAGAS"
 	@echo "  make app          - Lancer l'interface Streamlit"
-	@echo "--- Pipeline Base NBA (PostgreSQL) ---"
-	@echo "  make db-init      - Créer le schéma nba (database/nba_db_createdb.sql)"
-	@echo "  make db-load-dry  - Ingestion Excel en simulation (--dry-run)"
-	@echo "  make db-load      - Ingestion Excel réelle dans nba_db"
-	@echo "  make db-check     - Afficher le nombre de lignes des tables nba.*"
-	@echo "  make db           - db-init + db-load + db-check"
-	@echo "  make sql          - Tester l'agent SQL (src.tools.sql_tool) [étape suivante]"
+	@echo "--- Base NBA (SQLite : data/processed/nba.db) ---"
+	@echo "  make db-load      - Créer le schéma si besoin et importer le classeur Excel"
+	@echo "  make db           - Alias de db-load"
+	@echo "  make sql          - Tester l'agent SQL en lecture seule sur la base SQLite"
 	@echo "--- Qualité ---"
 	@echo "  make test         - pytest avec couverture"
 	@echo "  make lint         - ruff + black --check + mypy"
@@ -53,33 +50,24 @@ ollama-pull:
 	ollama pull mistral:7b-instruct
 	ollama pull qwen2.5:7b-instruct
 
+
 test:
 	python -m pytest tests/ --cov=src --cov-report=term-missing
 
 evaluate:
-	python -m src.evaluation.evaluate_ragas
+	python -m src.evaluation.evaluate_ragas --mode hybrid --db data/processed/nba.db
 
 app:
 	python -m streamlit run app/GeminiChat.py
 
-# --- Base de données NBA ---
-DB_PATH ?= data/processed/nba.db
-DDL_PATH ?= database/nba_db_createdb.sql
-Q ?= Combien de joueurs ?
-
-db-init:
-	python -c "import pathlib, sqlite3; p = pathlib.Path('$(DB_PATH)'); p.parent.mkdir(parents=True, exist_ok=True); conn = sqlite3.connect(p); conn.executescript(pathlib.Path('$(DDL_PATH)').read_text(encoding='utf-8')); conn.close(); print(f'Base initialisée : {p}')"
-
+# --- Base de données NBA (SQLite) ---
 db-load:
-	python -m database.load_excel_to_db --db $(DB_PATH) 
+	python database/load_excel_to_db.py --db data/processed/nba.db
 
-db-reset:
-	python -m database.load_excel_to_db --db $(DB_PATH) --reset
-
-db: db-init db-load
+db: db-load
 
 sql:
-	python -m database.sql_tool --db $(DB_PATH) -q "$(Q)"
+	python database/sql_tool.py --db data/processed/nba.db
 
 lint:
 	python -m ruff check src app tests

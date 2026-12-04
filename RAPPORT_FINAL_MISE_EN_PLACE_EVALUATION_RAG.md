@@ -78,7 +78,7 @@ Le delta est défini comme **Après − Avant**; valeur positive signifie une ha
 | Précision contextuelle (`context_precision`) | 0.016667 | 0.000000 | -0.016667 |
 | Rappel contextuel (`context_recall`) | 0.000000 | 0.000000 | 0.000000 |
 
-![Comparatif global des métriques RAGAS](comparatif_ragas_global.png)
+![Comparatif global des métriques RAGAS](comparatif_avant_apres_ragas.png)
 
 La pertinence de réponse augmente légèrement, mais la médiane demeure nulle. La fidélité baisse de 0,029167; la précision contextuelle, déjà faible, tombe de 0,016667 à zéro; le rappel ne change pas et reste nul. Au regard de la capacité à trouver des preuves, aucune amélioration mesurée n'est visible.
 
@@ -103,7 +103,7 @@ La pertinence de réponse augmente légèrement, mais la médiane demeure nulle.
 | hors-périmètre/numérique (n=8) | Précision contextuelle | 0.000000 | 0.000000 | 0.000000 |
 | hors-périmètre/numérique (n=8) | Rappel contextuel | 0.000000 | 0.000000 | 0.000000 |
 
-![Comparatif par catégorie](comparatif_ragas_categories.png)
+![Comparatif par catégorie](comparatif_avant_apres_ragas.png)
 
 Lecture des deltas :
 - **Simple (7)** : fidélité pratiquement inchangée (écart d'arrondi inférieur à 0,000001; Avant publié à 6 décimales), pertinence +0,117400; récupération nulle.

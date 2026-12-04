@@ -87,30 +87,32 @@ DATABASE_PATH=data/processed/nba.db
 
 ## Commandes courantes
 
-Exécuter les commandes depuis la racine du dépôt. Le Makefile accepte `PYTHON=python3` pour remplacer l’interpréteur.
+Exécuter les commandes depuis la racine du dépôt. Les recettes Python du Makefile appellent explicitement `python` ; aucune variable `PYTHON` n’y est définie pour changer cet interpréteur.
 
-| Commande | Action |
+| Commande | Action (selon le Makefile) |
 |---|---|
-| `make help` | Afficher les cibles disponibles |
-| `make setup` | Installer le projet et les dépendances SQLite/Excel |
-| `make data` | Ingérer les sources puis construire l’index |
-| `make index` | Reconstruire l’index depuis le corpus préparé |
-| `make vectorstore` | Alias historique de `make index` |
-| `make db-init` | Créer le schéma SQLite à partir de `database/nba_db_createdb.sql` |
-| `make db-load` | Charger le classeur NBA configuré dans la base |
-| `make db-check` | Afficher les volumes de lignes des tables NBA |
-| `make db` | Enchaîner initialisation, import et contrôle de la base |
-| `make sql` | Lancer l’outil SQL en lecture seule |
-| `make app` | Démarrer l’interface Streamlit `app/GeminiChat.py` |
-| `make evaluate` | Lancer l’évaluation RAGAS complète |
-| `make evaluate-resume` | Reprendre l’évaluation en réutilisant le cache |
-| `make evaluate-smoke` | Essai rapide sur une question avec cache |
-| `make test` | Lancer pytest avec rapport de couverture |
-| `make lint` | Vérifier Ruff, Black et mypy |
-| `make format` | Formater `src`, `app` et `tests` avec Black |
-| `make lock` | Générer `requirements-lock.txt` via pip-tools |
-| `make clean` | Supprimer caches et artefacts de couverture |
-| `make all` | Installer, ingérer/indexer puis exécuter les tests |
+| `make help` | Afficher l’aide et les principales cibles |
+| `make install` | Mettre à niveau pip et installer le projet avec l’extra `dev` |
+| `make install-db` | Mettre à niveau pip/setuptools/wheel et installer l’extra `db` |
+| `make setup` | Enchaîner `install` et `install-db` |
+| `make model` | Télécharger et enregistrer `intfloat/multilingual-e5-base` en CPU |
+| `make data` | Exécuter `src.ingestion.data_loader` puis `src.ingestion.indexer` |
+| `make vectorstore` | Exécuter `src.rag.vector_store` pour (re)construire le vector store FAISS |
+| `make ollama-pull` | Télécharger les modèles Ollama `mistral:7b-instruct` et `qwen2.5:7b-instruct` |
+| `make evaluate` | Exécuter `src.evaluation.evaluate_ragas` |
+| `make app` | Lancer Streamlit avec `app/GeminiChat.py` |
+| `make db-init` | Exécuter `src.ingestion.init_db` pour initialiser la base NBA |
+| `make db-load-dry` | Exécuter l’import Excel avec `--dry-run` |
+| `make db-load` | Exécuter l’import Excel dans la base NBA |
+| `make db-check` | Exécuter `src.ingestion.check_db` pour afficher le nombre de lignes des tables `nba.*` |
+| `make db` | Enchaîner `db-init`, `db-load` et `db-check` |
+| `make sql` | Exécuter `database.sql_tool` |
+| `make test` | Exécuter pytest sur `tests/` avec couverture de `src` |
+| `make lint` | Vérifier Ruff, Black (`--check`) et mypy |
+| `make format` | Formater `src`, `app` et `tests` avec Black (longueur de ligne 100) |
+| `make lock` | Exécuter pip-compile et écrire `requirements-lock.txt` |
+| `make clean` | Supprimer les caches Python/pytest/mypy/ruff et la couverture |
+| `make all` | Enchaîner `install`, `data`, `vectorstore` et `test` |
 
 Pour une première exécution typique : configurer `.env`, déposer les sources attendues dans `data/raw/`, puis lancer `make data`, `make db` si l’analyse SQL est nécessaire, et `make app`. `make evaluate` appelle les services configurés et peut consommer des quotas API.
 
