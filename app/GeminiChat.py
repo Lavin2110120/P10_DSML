@@ -12,6 +12,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 _LOG = logging.getLogger(__name__)
 
+from src.observability import configure_logfire, set_span_attributes, span
+
 # Questions chiffrées / statistiques dirigées vers SQLite; les demandes narratives
 # (histoire, opinions, explications de forum) conservent la voie RAG.
 _STATISTICAL_QUESTION = re.compile(
@@ -54,24 +56,25 @@ def _synthesize_sql_answer(question: str, sql_result: dict[str, Any], client: An
         f"Résultats SQL (référence factuelle) : {json.dumps(sql_result.get('rows', []), ensure_ascii=False, default=str)}"
     )
     try:
-        try:
-            response = generate(
-                prompt,
-                system_prompt="Tu es un assistant d'analyse basketball pour entraîneurs. Réponds avec précision et concision.",
-                temperature=0.2,
-            )
-        except TypeError:
-            # Support legacy/injected clients that accept only a prompt.
-            response = generate(prompt)
-        answer = str(response or "").strip()
-        answer = re.sub(r"^```(?:\w+)?\s*|\s*```$", "", answer, flags=re.IGNORECASE).strip()
-        return answer or fallback
+        with span("sql.synthesize"):
+            try:
+                response = generate(
+                    prompt,
+                    system_prompt="Tu es un assistant d'analyse basketball pour entraîneurs. Réponds avec précision et concision.",
+                    temperature=0.2,
+                )
+            except TypeError:
+                # Support legacy/injected clients that accept only a prompt.
+                response = generate(prompt)
+            answer = str(response or "").strip()
+            answer = re.sub(r"^```(?:\w+)?\s*|\s*```$", "", answer, flags=re.IGNORECASE).strip()
+            return answer or fallback
     except Exception as exc:
         _LOG.info("SQL answer synthesis failed; keeping SQL answer (%s)", type(exc).__name__)
         return fallback
 
 
-def route_question(
+def _route_question_impl(
     question: str,
     *,
     vector_store: Any,
@@ -84,7 +87,14 @@ def route_question(
     """Return SQL results for usable statistical answers; otherwise use RAG."""
     if is_statistical_question(question) and sql_agent is not None:
         try:
-            sql_result = sql_agent.ask(question)
+            # Le SQL et le nombre de lignes sont ajoutés au span après l'appel.
+            with span("rag.sql_execute") as sql_span:
+                sql_result = sql_agent.ask(question)
+                set_span_attributes(
+                    sql_span,
+                    sql=sql_result.get("sql_generated") or sql_result.get("sql", ""),
+                    row_count=len(sql_result.get("rows") or []),
+                )
         except Exception as exc:  # fail closed to established RAG pathway
             _LOG.warning("SQL routing failed; falling back to RAG: %s", exc)
             sql_result = {"error": f"{type(exc).__name__}: {exc}", "rows": []}
@@ -100,6 +110,27 @@ def route_question(
     answer = rag_fn(question, vector_store=vector_store, top_k=top_k, min_score=min_score)
     return {"route": "rag", "rag_answer": answer, "answer": answer.answer}
 
+
+
+def route_question(
+    question: str,
+    *,
+    vector_store: Any,
+    sql_agent: Any | None = None,
+    top_k: int | None = None,
+    min_score: float | None = None,
+    rag_fn: Any | None = None,
+    llm_client: Any | None = None,
+) -> dict[str, Any]:
+    """Trace le routage SQL/RAG sans modifier la signature publique."""
+    route = "sql" if is_statistical_question(question) and sql_agent is not None else "rag"
+    with span("rag.route_question", route=route) as active_span:
+        result = _route_question_impl(
+            question, vector_store=vector_store, sql_agent=sql_agent,
+            top_k=top_k, min_score=min_score, rag_fn=rag_fn, llm_client=llm_client,
+        )
+        set_span_attributes(active_span, route=result.get("route", route))
+        return result
 
 def init_rag():
     from src.rag.vector_store import VectorStoreManager
@@ -118,6 +149,7 @@ def init_sql():
 
 def main():
     """Run the backwards-compatible Streamlit chat interface."""
+    configure_logfire()
     import streamlit as st
     from src import config
 
@@ -155,17 +187,27 @@ def main():
             st.markdown(prompt)
         with st.chat_message("assistant"):
             with st.spinner("Recherche et génération..."):
-                result = route_question(
-                    prompt, vector_store=vsm, sql_agent=sql_agent,
-                    top_k=int(top_k), min_score=float(min_score),
-                )
+                with span("rag.chat_turn"):
+                    result = route_question(
+                        prompt, vector_store=vsm, sql_agent=sql_agent,
+                        top_k=int(top_k), min_score=float(min_score),
+                    )
             if result["route"] == "sql":
                 st.markdown(result["answer"])
                 st.caption("📊 Réponse calculée depuis la base de statistiques NBA")
                 sql_result = result["sql_result"]
                 with st.expander("Détails de la requête SQL"):
                     st.code(sql_result.get("sql_generated") or sql_result.get("sql", ""), language="sql")
-                    st.json(sql_result.get("rows", []))
+                    rows = sql_result.get("rows", [])
+                    if rows:
+                        rows_text = "\n".join(
+                            "\n".join(f"{key}: {value}" for key, value in row.items())
+                            if isinstance(row, dict) else str(row)
+                            for row in rows
+                        )
+                        st.text(rows_text)
+                    else:
+                        st.text("Aucune ligne retournée.")
             else:
                 answer = result["rag_answer"]
                 if answer.abstained:

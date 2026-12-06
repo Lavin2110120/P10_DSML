@@ -29,6 +29,33 @@ def configure() -> None:
 
 configure_logfire = configure
 
+
+def log_event(name: str, **attributes: Any) -> None:
+    """Émet un événement Logfire optionnel sans interrompre l'application."""
+    configure()
+    if _logfire is None:
+        return
+    try:
+        _logfire.info(name, **attributes)
+    except Exception:
+        # L'observabilité reste facultative, y compris si le transport échoue.
+        return
+
+
+def set_span_attributes(active_span: Any, **attributes: Any) -> None:
+    """Met à jour les attributs d'un span ouvert lorsque le SDK le permet."""
+    if active_span is None:
+        return
+    setter = getattr(active_span, "set_attribute", None)
+    if not callable(setter):
+        return
+    for key, value in attributes.items():
+        try:
+            setter(key, value)
+        except Exception:
+            continue
+
+
 @contextmanager
 def span(name: str, **attributes: Any) -> Iterator[Any]:
     """Use a Logfire span when possible, else yield as a safe no-op."""

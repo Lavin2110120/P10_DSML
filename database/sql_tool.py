@@ -28,6 +28,85 @@ _FORBIDDEN = re.compile(r"\b(?:insert|update|delete|drop|alter|truncate|create|g
 _COMMENT_OR_STRING = re.compile(r"--[^\n]*|/\*[\s\S]*?\*/|'(?:''|[^'])*'|\"(?:\"\"|[^\"])*\"")
 
 
+_SQL_CAST_TYPES = (
+    r"smallint|integer|int|bigint|real|float|double(?:\s+precision)?|numeric|decimal|"
+    r"text|varchar|character(?:\s+varying)?|char|boolean|bool|date|datetime|timestamp|blob"
+)
+_CAST_RE = re.compile(
+    rf"(?P<column>(?:\"(?:\"\"|[^\"])+\"|`[^`]+`|[A-Za-z_][A-Za-z0-9_$]*)"
+    rf"(?:\s*\.\s*(?:\"(?:\"\"|[^\"])+\"|`[^`]+`|[A-Za-z_][A-Za-z0-9_$]*))*)"
+    rf"\s*::\s*(?P<type>{_SQL_CAST_TYPES})(?:\s*\(\s*\d+(?:\s*,\s*\d+)?\s*\))?",
+    re.IGNORECASE,
+)
+
+
+def _rewrite_sql_code(code: str) -> str:
+    """Réécrit des idiomes PostgreSQL simples dans le code SQL, hors littéraux."""
+    code = re.sub(r"\bILIKE\b", "LIKE", code, flags=re.IGNORECASE)
+    code = _CAST_RE.sub(lambda match: f"CAST({match.group('column')} AS {match.group('type')})", code)
+    code = re.sub(r"\bNOW\s*\(\s*\)", "datetime('now')", code, flags=re.IGNORECASE)
+    code = re.sub(r"\bTRUE\b", "1", code, flags=re.IGNORECASE)
+    code = re.sub(r"\bFALSE\b", "0", code, flags=re.IGNORECASE)
+    return code
+
+
+def normalize_sql(sql: str) -> str:
+    """Normalise des incompatibilités SQL courantes sans toucher aux littéraux.
+
+    Les identifiants cités restent protégés des substitutions lexicales; les casts
+    de colonnes citées (par exemple ``"col name"::text``) sont néanmoins convertis.
+    Les commentaires restent inchangés et sont rejetés par validate_sql.
+    """
+    if not isinstance(sql, str):
+        return sql
+    literals: list[str] = []
+
+    def mask_literal(match: re.Match[str]) -> str:
+        literals.append(match.group(0))
+        return f"\x00LITERAL{len(literals) - 1}\x00"
+
+    # Les apostrophes seulement délimitent ici les littéraux SQL; les autres
+    # formes entre guillemets sont identifiants SQLite et doivent rester castables.
+    masked = re.sub(r"'(?:''|[^'])*'", mask_literal, sql)
+    masked = _CAST_RE.sub(
+        lambda match: f"CAST({match.group('column')} AS {match.group('type')})", masked
+    )
+
+    # Remplacer les mots-clés uniquement hors identifiants cités.
+    parts: list[str] = []
+    code_start = 0
+    i = 0
+    while i < len(masked):
+        if masked[i] in '\"`[':
+            if code_start < i:
+                parts.append(_rewrite_sql_code(masked[code_start:i]))
+            opener = masked[i]
+            closer = ']' if opener == '[' else opener
+            start = i
+            i += 1
+            while i < len(masked):
+                if masked[i] == closer:
+                    if i + 1 < len(masked) and masked[i + 1] == closer and opener != '[':
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            parts.append(masked[start:i])
+            code_start = i
+        else:
+            i += 1
+    if code_start < len(masked):
+        parts.append(_rewrite_sql_code(masked[code_start:]))
+    normalized = "".join(parts)
+    normalized = re.sub(
+        r"\x00LITERAL(\d+)\x00", lambda match: literals[int(match.group(1))], normalized
+    ).rstrip()
+    # Plusieurs terminateurs consécutifs en fin de requête sont inoffensifs;
+    # les terminateurs internes restent soumis au contrôle mono-instruction.
+    return re.sub(r";+$", "", normalized).rstrip()
+
+
 def validate_sql(sql: str, max_limit: int | None = None) -> str:
     """N'accepte que SELECT/WITH, une instruction, sans commentaire, avec LIMIT plafonné."""
     if not isinstance(sql, str) or not sql.strip():
@@ -158,9 +237,15 @@ class NBASQLAgent:
     def _generate_sql(self, question: str) -> str:
         examples = "\n".join(f"Question: {q}\nSQL SQLite: {sql}" for q, sql in FEW_SHOT_EXAMPLES)
         prompt = (
-            "Écris une seule requête SQL SQLite SELECT ou WITH ... SELECT. Aucune écriture, "
-            "aucun schéma ni préfixe PostgreSQL. Pour les dates, utiliser strftime. "
-            "Aucun markdown, aucune explication.\nSchéma SQLite réel:\n" + self.schema_summary +
+            "Écris une seule requête en dialecte SQLite, SELECT ou WITH ... SELECT uniquement. "
+            "Interdits : syntaxe PostgreSQL (ILIKE, ::cast, NOW(), DATE_TRUNC, EXTRACT), "
+            "TOP, SERIAL, STRING_AGG et CONCAT. Pour une recherche insensible à la casse, "
+            "utilise LOWER(col) LIKE LOWER('%x%') (SQLite LIKE est insensible à la casse ASCII). "
+            "Concatène avec ||; convertis avec CAST(expr AS type); traite les dates avec date() "
+            "ou strftime(); utilise GROUP_CONCAT; utilise LIMIT, jamais TOP. "
+            "Pour division flottante, utilise 1.0*expr ou CAST(... AS REAL); évite la division "
+            "par zéro avec NULLIF(denominateur, 0). Pas d'écriture, pas de markdown ni explication. "
+            "Aucun booléen SQL TRUE/FALSE : utilise 1/0.\nSchéma SQLite réel:\n" + self.schema_summary +
             "\nExemples:\n" + examples + f"\nQuestion: {question}\nSQL SQLite:"
         )
         response = self._gemini().generate_content(prompt, temperature=0.0)
@@ -171,7 +256,7 @@ class NBASQLAgent:
     def execute_sql(self, sql: str) -> dict[str, Any]:
         safe_sql = sql
         try:
-            safe_sql = validate_sql(sql)
+            safe_sql = validate_sql(normalize_sql(sql))
             if self._provided_connection is not None:
                 conn = self._provided_connection
                 previous_query_only = conn.execute("PRAGMA query_only").fetchone()[0]

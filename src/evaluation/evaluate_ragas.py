@@ -17,7 +17,7 @@ import pandas as pd
 from src import config
 from src.llm import embeddings as project_embeddings
 from src.llm.gemini_client import GeminiClient, create_llm_client, get_shared_rate_limiter
-from src.observability import span
+from src.observability import log_event, span
 from src.rag.vector_store import VectorStoreManager
 from src.ssl_bypass import apply_ssl_bypass
 
@@ -735,14 +735,15 @@ def evaluate(records: list[dict[str, Any]], judge: Any | None = None) -> pd.Data
             scored[metric] = values.to_numpy()
 
         if referenced_positions:
-            recall_result = ragas_evaluate(
-                dataset=make_dataset([valid[i] for i in referenced_positions]),
-                metrics=[ContextRecall()],
-                llm=llm_wrapper,
-                embeddings=embedding_wrapper,
-                run_config=run_config,
-            )
-            recall_scores = recall_result.to_pandas().reset_index(drop=True)
+            with span("rag.ragas_context_recall", question_count=len(referenced_positions)):
+                recall_result = ragas_evaluate(
+                    dataset=make_dataset([valid[i] for i in referenced_positions]),
+                    metrics=[ContextRecall()],
+                    llm=llm_wrapper,
+                    embeddings=embedding_wrapper,
+                    run_config=run_config,
+                )
+                recall_scores = recall_result.to_pandas().reset_index(drop=True)
             if len(recall_scores) != len(referenced_positions):
                 raise ValueError(
                     f"RAGAS a retourné {len(recall_scores)} lignes de rappel pour "
@@ -766,7 +767,26 @@ def evaluate(records: list[dict[str, Any]], judge: Any | None = None) -> pd.Data
             )
     finally:
         ragas_logger.removeHandler(capture)
-    return scored.reset_index(drop=True)
+    scored = scored.reset_index(drop=True)
+    score_rows = []
+    for index, record in enumerate(valid):
+        metrics = {
+            metric: (float(scored.at[index, metric]) if pd.notna(scored.at[index, metric]) else None)
+            for metric in METRICS
+        }
+        score_rows.append(metrics)
+        log_event(
+            "ragas.scores",
+            question=record.get("question", ""),
+            category=record.get("category", "non_classé"),
+            metrics=metrics,
+        )
+    aggregate = {}
+    for metric in METRICS:
+        values = [row[metric] for row in score_rows if row[metric] is not None]
+        aggregate[metric] = sum(values) / len(values) if values else None
+    log_event("ragas.scores_aggregate", question_count=len(valid), metrics=aggregate)
+    return scored
 
 
 def _write_results(records: list[dict[str, Any]], evaluation: pd.DataFrame) -> tuple[pd.DataFrame, int]:

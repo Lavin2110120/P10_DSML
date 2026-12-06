@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 import pandas as pd
 from pydantic import BaseModel, ConfigDict, StrictInt, ValidationError, create_model
+from src.observability import set_span_attributes, span
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -135,9 +136,12 @@ def load_workbook(excel_path: Path, db_path: Path, season_label: str, reset: boo
     counts = {"teams": 0, "seasons": 0, "players": 0, "stats": 0, "rejected": 0}
     with _connect(db_path) as db:
         _ensure_ddl(db, reset)
-        workbook = pd.ExcelFile(excel_path)
-        if "Equipe" in workbook.sheet_names:
-            team_df = pd.read_excel(workbook, sheet_name="Equipe")
+        with span("database.load_read") as read_span:
+            workbook = pd.ExcelFile(excel_path)
+            team_df = pd.read_excel(workbook, sheet_name="Equipe") if "Equipe" in workbook.sheet_names else None
+            frame = pd.read_excel(workbook, sheet_name="Données NBA", header=1)
+            set_span_attributes(read_span, data_rows=len(frame), team_rows=len(team_df) if team_df is not None else 0)
+        if team_df is not None:
             for _, row in team_df.iterrows():
                 code, name = _clean(row.get("Code")), _clean(row.get("Nom complet de l'équipe"))
                 if code is not None and name is not None:
@@ -146,7 +150,6 @@ def load_workbook(excel_path: Path, db_path: Path, season_label: str, reset: boo
                     if code and name:
                         cur = db.execute("INSERT OR IGNORE INTO teams(team_code, team_name) VALUES (?, ?)", (code, name))
                         counts["teams"] += max(cur.rowcount, 0)
-        frame = pd.read_excel(workbook, sheet_name="Données NBA", header=1)
         column_map = _column_map(list(frame.columns))
         mapped_headers = {_header(column) for column in column_map}
         if not {"Player", "Team"}.issubset(mapped_headers):
@@ -165,24 +168,26 @@ def load_workbook(excel_path: Path, db_path: Path, season_label: str, reset: boo
                 if isinstance(raw.get(key), float) and raw[key].is_integer():
                     raw[key] = int(raw[key])
             try:
-                validated = Model.model_validate(raw)
-                data = validated.model_dump(exclude_none=True)
-                data["name"] = data["name"].strip()
-                data["team_code"] = data["team_code"].strip().upper()
-                if not data["name"] or not data["team_code"]:
-                    raise ValueError("Nom de joueur ou code équipe vide.")
-                team = db.execute("SELECT team_id FROM teams WHERE team_code=?", (data["team_code"],)).fetchone()
-                if team is None:
-                    raise ValueError(f"Équipe inconnue : {data['team_code']}")
-                player_cur = db.execute("INSERT OR IGNORE INTO players(name, team_id) VALUES (?, ?)", (data["name"], team[0]))
-                counts["players"] += max(player_cur.rowcount, 0)
-                player_id = db.execute("SELECT player_id FROM players WHERE name=?", (data["name"],)).fetchone()[0]
-                stat_data = {key: data[key] for key in STAT_FIELDS if key in data}
-                columns = ["player_id", "team_id", "season_id", *stat_data]
-                values = [player_id, team[0], season_id, *stat_data.values()]
-                marks = ",".join("?" for _ in columns)
-                cur = db.execute(f"INSERT OR IGNORE INTO stats ({','.join(columns)}) VALUES ({marks})", values)
-                counts["stats"] += max(cur.rowcount, 0)
+                with span("database.load_validate", row_number=row_number, row_count=1):
+                    validated = Model.model_validate(raw)
+                    data = validated.model_dump(exclude_none=True)
+                    data["name"] = data["name"].strip()
+                    data["team_code"] = data["team_code"].strip().upper()
+                    if not data["name"] or not data["team_code"]:
+                        raise ValueError("Nom de joueur ou code équipe vide.")
+                    team = db.execute("SELECT team_id FROM teams WHERE team_code=?", (data["team_code"],)).fetchone()
+                    if team is None:
+                        raise ValueError(f"Équipe inconnue : {data['team_code']}")
+                with span("database.load_insert", row_number=row_number, row_count=1):
+                    player_cur = db.execute("INSERT OR IGNORE INTO players(name, team_id) VALUES (?, ?)", (data["name"], team[0]))
+                    counts["players"] += max(player_cur.rowcount, 0)
+                    player_id = db.execute("SELECT player_id FROM players WHERE name=?", (data["name"],)).fetchone()[0]
+                    stat_data = {key: data[key] for key in STAT_FIELDS if key in data}
+                    columns = ["player_id", "team_id", "season_id", *stat_data]
+                    values = [player_id, team[0], season_id, *stat_data.values()]
+                    marks = ",".join("?" for _ in columns)
+                    cur = db.execute(f"INSERT OR IGNORE INTO stats ({','.join(columns)}) VALUES ({marks})", values)
+                    counts["stats"] += max(cur.rowcount, 0)
             except (ValidationError, ValueError, TypeError, sqlite3.Error) as exc:
                 rejects.append({"feuille": "Données NBA", "ligne": row_number,
                                 "motif": f"{type(exc).__name__}: {exc}"})
