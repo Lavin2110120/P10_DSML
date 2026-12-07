@@ -15,6 +15,8 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 from src import config
 from src.ssl_bypass import apply_ssl_bypass
+from langchain_core.tools import StructuredTool
+
 
 apply_ssl_bypass()
 FEW_SHOT_EXAMPLES = [
@@ -302,7 +304,6 @@ class NBASQLAgent:
         result["answer"] = _format_result(result)
         return result
 
-
 def _format_result(result: dict[str, Any]) -> str:
     if result.get("error"):
         return f"La requête SQL a échoué : {result['error']}"
@@ -310,6 +311,26 @@ def _format_result(result: dict[str, Any]) -> str:
     if not rows:
         return "La requête n'a retourné aucune ligne."
     return f"Résultat SQL ({len(rows)} ligne(s)) : {json.dumps(rows, ensure_ascii=False, default=str)}"
+
+def build_nba_sql_tool(db_path: str = "data/processed/nba.db") -> StructuredTool:
+    """Expose l'agent SQL sous forme de Tool LangChain."""
+    agent = NBASQLAgent(db_path)  # adapte les arguments au vrai constructeur
+
+    def _run(question: str) -> str:
+        result = agent.answer(question)  # adapte au vrai nom de la méthode
+        return result if isinstance(result, str) else str(result)
+
+    return StructuredTool.from_function(
+        func=_run,
+        name="nba_sql",
+        description=(
+            "Répond aux questions chiffrées NBA (statistiques, classements, "
+            "comparaisons) en générant et exécutant du SQL en lecture seule."
+        ),
+    )
+
+
+nba_sql_tool = build_nba_sql_tool()
 
 
 def main() -> None:

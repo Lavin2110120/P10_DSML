@@ -62,6 +62,7 @@ docs/
 # Rapports / sorties générés par l'agent
 reports/
 outputs/
+*.pptx
 
 # Caches des outils de qualité
 .pytest_cache/

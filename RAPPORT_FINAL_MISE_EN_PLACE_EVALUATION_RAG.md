@@ -1,171 +1,188 @@
-# Rapport final d'audit — Mise en place et évaluation du RAG hybride
+# Rapport final d’audit — Mise en place et évaluation du RAG hybride
 
-**Projet :** SportSee P10 — assistant NBA · **Périmètre :** comparaison de la baseline documentaire Étape 1 et du CSV Après transmis · **Date :** 4 décembre 2026.
+**Projet :** SportSee P10 — assistant NBA · **Périmètre :** comparaison de l’étape 1 historique, du run baseline RAG avec code final et du run hybride SQL+RAG · **Date de mise à jour :** 7 décembre 2026.
 
-> **Synthèse.** Les 30 réponses du fichier `ragas_scores.csv` ont un statut `ok` et aucune métrique manquante. Après, la fidélité moyenne est **0.901667**, la pertinence **0.262423**, la précision contextuelle **0.000000** et le rappel contextuel **0.000000**. Par rapport aux chiffres « Avant » publiés dans le rapport Étape 1, les deltas globaux sont respectivement **−0,029167**, **+0,030048**, **−0,016667** et **0,000000**. Les métriques de récupération restent nulles après. Point de prudence majeur : malgré la description Étape 3 « hybride RAG+SQL », les 30 observations du CSV Après sont toutes routées `rag`; `sql_generated` et `sql_error` sont entièrement vides. Ces mesures ne valident donc pas le parcours SQL hybride.
+> **Synthèse.** Les deux nouveaux exports comportent chacun **30 lignes**, toutes `ok`, et aucun NaN parmi les quatre métriques. La baseline RAG finale (30/30 routes `rag`) obtient F/AR/CP/CR = **0.814048 / 0.626856 / 0.470324 / 0.283333**. Le run hybride (16 `rag`, 9 `sql`, 5 `sql_fallback_rag`) obtient **0.887963 / 0.747997 / 0.694583 / 0.347222**. Face à la baseline code final, les deltas sont **+0.073915 / +0.121142 / +0.224259 / +0.063889**. Le run hybride contient une erreur SQL `ILIKE` sur SQLite et passe en fallback RAG. **L’étape 1 est historique et de protocole différent**; elle sert de repère descriptif, pas de comparaison contrôlée équivalente.
 
 ## 1. Résumé exécutif et chiffres clés
 
-- Jeu fourni : **30 questions**, réparties en simple **7**, complexe **7**, bruitée **8**, hors-périmètre/numérique **8**. Le fichier `questions_metier.csv` et le CSV de scores Après concordent pour le nombre d'observations et les catégories.
-- Après : **30/30 `ok`**, **0 erreur**, **0 NaN pour chacune des quatre métriques**. Toutes les valeurs de `route_used` sont `rag` (**30/30**); aucune requête SQL n'est enregistrée.
-- **Pertinence réponse** : 0.262423, en hausse de +0.030048 par rapport au chiffre Avant publié. Mais médiane **0,000000** : quelques valeurs élevées masquent une majorité de scores nuls.
-- **Fidélité** : 0.901667, en baisse de -0.029166. Elle est élevée pour les abstentions, mais ne prouve pas l'exactitude.
-- **Précision et rappel contextuels** : tous deux **0,000000** après; le déficit de preuve retrouvée demeure. La seule précision non nulle du tableau Avant concernait le bruité (0,062500), et elle disparaît dans les scores Après.
-- De nombreux résultats numériques Après contiennent des valeurs incorrectes par rapport à `reference`; une réponse formulée de manière fluide ou pertinente n'est pas une réponse correcte.
+- Jeu évalué : **30 questions** par run; répartition : simple **7**, complexe **7**, bruitée **8**, hors-périmètre/numérique **8**. Les deux runs finaux se rejoignent sur l’ensemble des 30 questions (appariement par libellé de question).
+- Les deux CSV détaillés ont **30/30 statuts `ok`**, **0 statut erreur** et **0 NaN sur chaque métrique**. Ce statut technique `ok` n’implique pas l’absence d’erreur SQL : une ligne hybride porte une erreur SQL enregistrée et a tout de même un résultat scoré après fallback.
+- Routes : baseline finale **30 `rag`**. Run hybride : **16 `rag`**, **9 `sql`**, **5 `sql_fallback_rag`**. Des requêtes SQL sont renseignées sur 14 lignes (les 9 routes SQL et 5 fallbacks); une seule erreur SQL explicite.
+- Comparée à la baseline finale, la moyenne hybride progresse sur les quatre métriques; ce gain est surtout porté par la **précision contextuelle (+0,224259)** et la **pertinence (+0,121141)**. Ces scores RAGAS ne démontrent pas, à eux seuls, que chaque réponse est exacte ni que les bonnes règles de calcul/tabulation ont été appliquées.
+- Le contraste le plus net est sur les demandes hors-périmètre/numériques : les moyennes hybrides passent de CP/CR **0,000000 / 0,000000** à **1,000000 / 0,322917** et la pertinence de **0,194499** à **0,692281**. La fidélité progresse aussi de **0,512500** à **0,885417**. À l’inverse, pour les questions simples, le score moyen baisse en fidélité (0,857143→0,714286), pertinence (0,822681→0,652769) et rappel (0,428571→0,285714); la précision reste à 0,535714.
+- Les moyennes de la baseline RAG code final sont déjà très supérieures aux chiffres historiques Étape 1 sur AR/CP/CR. Cette différence ne peut être attribuée à un changement de code seul : **protocole, exécution et versions du run historique ne sont pas établis comme identiques**.
 
-## 2. Étape 1 — Rappel de l'architecture et de la baseline
+## 2. Étape 1 — Rappel de l’architecture et de la baseline
 
 ### 2.1 Architecture initiale
 
-Le prototype initial est un RAG documentaire : ingestion de sources PDF, XLSX et TXT, extraction PDF avec possibilité d'OCR si l'extraction textuelle échoue, conversion des feuilles Excel en textes structurés, normalisation, déduplication SHA-256 et découpage configuré par défaut à **3 000 caractères** avec chevauchement **300 caractères**. Les documents/chunks sont validés par modèles Pydantic (`Document`, `Chunk`, `RAGAnswer`); l'indexeur revalide les entrées.
+Le prototype initial est un RAG documentaire : ingestion de sources PDF, XLSX et TXT, extraction PDF avec possibilité d’OCR si l’extraction textuelle échoue, conversion des feuilles Excel en textes structurés, normalisation, déduplication SHA-256 et découpage configuré par défaut à **3 000 caractères** avec chevauchement **300 caractères**. Les documents/chunks sont validés par modèles Pydantic (`Document`, `Chunk`, `RAGAnswer`); l’indexeur revalide les entrées.
 
-Les embeddings sont configurés via Gemini (`gemini-embedding-001`, dimension déclarée 3072) ou un chemin E5 local optionnel. FAISS utilise un index de produit scalaire sur vecteurs normalisés; recherche dense top-k, **k=3 par défaut**. L'audit Étape 1 ne trouve pas de preuve d'un BM25 ou reranker dans le chemin mesuré. La génération répond en français, doit s'appuyer sur les contextes et s'abstenir en leur absence. `evaluate_ragas.py` peut appeler un agent Pydantic AI typé avec repli sur Gemini. Logfire est instrumenté de façon facultative (« if-token-present »), avec spans ingestion, embeddings, recherche, génération/évaluation; son instrumentation ne prouve pas que des traces ont été persistées pour le run.
+Les embeddings sont configurés via Gemini (`gemini-embedding-001`, dimension déclarée 3072) ou un chemin E5 local optionnel. FAISS utilise un index de produit scalaire sur vecteurs normalisés; recherche dense top-k, **k=3 par défaut**. L’audit Étape 1 ne trouve pas de preuve d’un BM25 ou reranker dans le chemin mesuré. La génération répond en français, doit s’appuyer sur les contextes et s’abstenir en leur absence. `evaluate_ragas.py` peut appeler un agent Pydantic AI typé avec repli sur Gemini. Logfire est instrumenté de façon facultative; la présence d’instrumentation ne prouve pas que des traces aient été persistées pour un run donné.
 
-L'évaluation RAGAS porte sur **30 questions** et quatre métriques de 0 à 1 : `faithfulness`, `answer_relevancy`, `context_precision`, `context_recall`. Elles mesurent respectivement le soutien par contexte, la pertinence à la question, la pertinence/qualité du classement des contextes et la couverture de la référence. Elles ne sont pas interchangeables avec une vérification de vérité métier.
+L’évaluation utilise quatre métriques RAGAS de 0 à 1 : `faithfulness`, `answer_relevancy`, `context_precision`, `context_recall`. Elles mesurent respectivement le soutien par contexte, la pertinence à la question, la précision des contextes récupérés et la couverture de la référence; elles ne remplacent pas une vérification métier indépendante.
 
-### 2.2 Résultats Avant — chiffres du rapport Étape 1
+### 2.2 Résultats de l’Étape 1 historique — repère, protocole distinct
 
-Les nombres ci-dessous reprennent les résultats annoncés explicitement dans `RAPPORT_ETAPE_1_AUDIT_RAG.md` (moyennes à six décimales; échantillon complet **n=30**, sans NaN selon ce rapport).
+Les chiffres historiques ci-dessous sont repris de `RAPPORT_ETAPE_1_AUDIT_RAG.md`. Le rapport les rattache à un export complet de **30 questions**, toutes `ok`, sans NaN métriques. Cette étape est explicitement un prototype RAG sans SQL dans le parcours d’évaluation. Les exports nouveaux sont deux runs finals soumis par l’utilisateur; faute de manifeste attestant mêmes modèles/juges, versions, cache, index, prompts et conditions d’exécution, les comparaisons avec Étape 1 sont **indicatives uniquement**.
 
-| Métrique | Avant (moyenne) | Médiane Avant | NaN Avant |
+| Métrique | Moyenne historique | Médiane historique | NaN historique rapporté |
 |---|---:|---:|---:|
 | Fidélité (`faithfulness`) | 0.930833 | 1.000000 | 0/30 |
 | Pertinence de réponse (`answer_relevancy`) | 0.232375 | 0.000000 | 0/30 |
 | Précision contextuelle (`context_precision`) | 0.016667 | 0.000000 | 0/30 |
 | Rappel contextuel (`context_recall`) | 0.000000 | 0.000000 | 0/30 |
-| Statut technique | 30 `ok` / 30 | — | — |
 
-| Catégorie | n | Fidélité | Pertinence réponse | Précision contexte | Rappel contexte |
+Les scores historiques par catégorie sont présentés dans le tableau comparatif de la section 4.3. Le diagnostic du rapport Étape 1 relevait un décalage entre les questions de discussion Reddit et les contextes documentaires/tabulaires retournés, et insistait sur le fait qu’une fidélité élevée pouvait refléter une abstention ou une réponse fidèle au mauvais contexte plutôt qu’une réponse correcte.
+
+## 3. Étape 2 — Intégration des données structurées et routage hybride (code audité)
+
+Le code fourni documente une voie d’import Excel vers SQLite. `load_excel_to_db.py` lit les feuilles attendues, remappe les colonnes statistiques (par ex. `PTS`, `AST`, `REB`), nettoie et valide les lignes, puis les insère dans les tables définies. `sql_tool.py` expose un agent SQL : le modèle reçoit le schéma SQLite et des exemples, génère une requête; la validation vise à limiter l’exécution à `SELECT`/`WITH ... SELECT`, imposer un `LIMIT` et bloquer les modifications. L’exécution est prévue en lecture seule avec authorizer SQLite.
+
+Le routage est décrit comme une heuristique lexicale dirigeant les questions numériques/statistiques vers SQL et les questions narratives vers RAG. En cas d’échec ou de résultat vide, le parcours peut retomber sur RAG. Le mécanisme est donc un routage/fallback entre sources, pas nécessairement une fusion systématique des preuves SQL et documentaires.
+
+## 4. Étape 3 — Résultats des nouveaux runs
+
+### 4.1 Fichiers, couverture, statuts et routes
+
+`baseline_ragas_scores.csv` et `ragas_scores.csv` contiennent chacun **30 lignes × 14 colonnes** : les métadonnées de réponse, catégorie/question, `route_used`, champs SQL et quatre scores RAGAS. Leurs fichiers agrégés par catégorie contiennent chacun **4 lignes × 6 colonnes**. Dans les deux exports détaillés, toutes les métriques ont **0 NaN / 30** et les statuts sont **30 `ok`**. Les colonnes `error` sont vides sur les 30 lignes; pour la baseline : `sql_generated` est manquant sur 30/30 lignes et `sql_error` est manquant sur 30/30 lignes. Pour le run hybride, `sql_generated` est présent sur **14/30** observations et `sql_error` sur **1/30**.
+
+La distribution de routes est :
+
+| Run | `rag` | `sql` | `sql_fallback_rag` | Statuts `ok` | NaN métriques |
 |---|---:|---:|---:|---:|---:|
-| simple | 7 | 0.857143 | 0.000000 | 0.000000 | 0.000000 |
-| complexe | 7 | 0.928571 | 0.117950 | 0.000000 | 0.000000 |
-| bruitée | 8 | 0.968750 | 0.000000 | 0.062500 | 0.000000 |
-| hors-périmètre/numérique | 8 | 0.959375 | 0.768200 | 0.000000 | 0.000000 |
+| Baseline RAG code final | 30 | 0 | 0 | 30/30 | 0/30 pour chaque métrique |
+| Hybride SQL+RAG | 16 | 9 | 5 | 30/30 | 0/30 pour chaque métrique |
 
-Le diagnostic publié était celui d'un décalage corpus/preuve : les questions sur des opinions ou discussions Reddit remontent des tableaux, dictionnaires ou listes d'équipes; les questions Excel obtiennent parfois des lignes fragmentaires. La forte fidélité est compatible avec des réponses d'abstention prudentes, non avec un bon taux de réponse.
+Dans les 9 routes `sql`, une SQL est enregistrée par ligne; dans les 5 routes de fallback, une SQL est également enregistrée. Sur ces cinq fallbacks, **une** porte une erreur explicite. Dans les 16 routes `rag`, aucune SQL n’est enregistrée. Le `status=ok` semble donc indiquer que l’évaluation/réponse s’est terminée, et non que l’étape SQL a réussi.
 
-## 3. Étape 2 — Intégration données structurées et routage hybride (code audité)
+### 4.2 Moyennes globales et interprétation des deltas
 
-Le code fourni documente une voie d'import Excel vers SQLite. `load_excel_to_db.py` lit « Données NBA » à partir de la ligne d'en-tête prévue et la feuille `Equipe` si disponible. Il remappe explicitement les colonnes (`PTS`→`points`, `AST`→`assists`, `REB`→`rebounds`, etc.), nettoie les valeurs, valide chaque ligne avec un modèle Pydantic dynamique (champs supplémentaires interdits) et journalise les lignes rejetées dans un CSV. Les tables relationnelles sont créées à partir du DDL; insertion avec `INSERT OR IGNORE` pour favoriser l'idempotence.
+Le tableau combine les trois étapes. Les deltas Étape 1→baseline finale sont affichés pour référence, mais la comparaison historique n’est pas contrôlée; Δ hybride−baseline compare les deux nouveaux runs sur leurs 30 questions appariées. Delta positif signifie hausse du score, pas automatiquement meilleure qualité métier.
 
-`sql_tool.py` expose `NBASQLAgent`: le modèle reçoit le schéma SQLite découvert et des exemples few-shot, génère une requête SQLite, puis `validate_sql` n'autorise qu'une instruction `SELECT` ou `WITH ... SELECT`, plafonne `LIMIT` et bloque notamment les instructions d'écriture. L'exécution ouvre la base en lecture seule, active `query_only`, ajoute un authorizer SQLite et limite le nombre de lignes. Les sorties incluent la SQL générée, les lignes, les erreurs éventuelles et une réponse formatée.
-
-Dans `GeminiChat(1).py`/`GeminiChat(2).py`, une heuristique lexicale (`combien`, `total`, `points`, `passes`, `meilleur`, etc.) dirige les questions numériques vers SQL. Si SQL échoue ou ne retourne pas de lignes, le parcours retombe sur le RAG. Les requêtes narratives restent en RAG. Cette architecture réalise un **routage exclusif** SQL-ou-RAG au niveau du chat, plutôt qu'une fusion systématique des preuves SQL et documentaires.
-
-## 4. Étape 3 — Résultats Après
-
-### 4.1 Fichiers et colonnes
-
-`ragas_scores.csv` contient **30 lignes × 14 colonnes** : `status`, `error`, `category`, `question`, `answer`, `contexts`, `reference`, `route_used`, `sql_generated`, `sql_error`, et les quatre métriques RAGAS (`faithfulness`, `answer_relevancy`, `context_precision`, `context_recall`). `ragas_scores_par_categorie.csv` contient **4 lignes × 6 colonnes** : `category`, `questions` et les quatre moyennes. Sa valeur « questions » donne 8 bruitées, 7 complexes, 8 hors-périmètre/numériques et 7 simples.
-
-| Métrique | Moyenne Après | Médiane | Minimum | Maximum | NaN |
+| Métrique | Étape 1 historique* | Baseline RAG code final (n=30) | Hybride SQL+RAG (n=30) | Δ baseline − étape 1 | Δ hybride − baseline |
 |---|---:|---:|---:|---:|---:|
-| Fidélité | 0.901667 | 1.000000 | 0.000000 | 1.000000 | 0/30 |
-| Pertinence réponse | 0.262423 | 0.000000 | 0.000000 | 0.876318 | 0/30 |
-| Précision contexte | 0.000000 | 0.000000 | 0.000000 | 0.000000 | 0/30 |
-| Rappel contexte | 0.000000 | 0.000000 | 0.000000 | 0.000000 | 0/30 |
+| Fidélité (`faithfulness`) | 0.930833 | 0.814048 | 0.887963 | -0.116785 | +0.073915 |
+| Pertinence réponse (`answer_relevancy`) | 0.232375 | 0.626856 | 0.747997 | +0.394481 | +0.121142 |
+| Précision contexte (`context_precision`) | 0.016667 | 0.470324 | 0.694583 | +0.453657 | +0.224259 |
+| Rappel contexte (`context_recall`) | 0.000000 | 0.283333 | 0.347222 | +0.283333 | +0.063889 |
 
-La moyenne et l'agrégé par catégorie concordent aux six décimales affichées. Dans les 30 lignes, les statuts sont tous `ok`; `error`, `sql_generated` et `sql_error` sont vides (**30 NaN chacun**). Toutes les lignes ont `route_used=rag`. Ces NaN de colonnes de diagnostic SQL ne sont pas des NaN de métriques.
 
-### 4.2 Comparatif global et deltas
+![Comparatif global des métriques RAGAS](comparatif_global_ragas.png)
 
-Le delta est défini comme **Après − Avant**; valeur positive signifie une hausse du score, pas nécessairement une meilleure exactitude métier.
+Le gain du run hybride par rapport à la baseline RAG code final est cohérent sur les quatre agrégats. Il ne faut pas en déduire un « taux de réponses justes » : `faithfulness` juge l’ancrage de la réponse dans le contexte, et la pertinence peut être haute même lorsqu’un chiffre, une attribution ou l’interprétation d’un commentaire est erroné. Les moyennes agrégées masquent aussi les performances différentes de SQL, RAG et fallback.
 
-| Métrique | Avant | Après | Δ Après − Avant |
-|---|---:|---:|---:|
-| Fidélité (`faithfulness`) | 0.930833 | 0.901667 | -0.029166 |
-| Pertinence de réponse (`answer_relevancy`) | 0.232375 | 0.262423 | 0.030048 |
-| Précision contextuelle (`context_precision`) | 0.016667 | 0.000000 | -0.016667 |
-| Rappel contextuel (`context_recall`) | 0.000000 | 0.000000 | 0.000000 |
+### 4.3 Comparatif par catégorie
 
-![Comparatif global des métriques RAGAS](comparatif_avant_apres_ragas.png)
+*L’Étape 1 historique est incluse pour conserver le repère, avec sa réserve de protocole différent. Les deltas affichés sont ceux du run hybride moins la baseline code final.*
 
-La pertinence de réponse augmente légèrement, mais la médiane demeure nulle. La fidélité baisse de 0,029167; la précision contextuelle, déjà faible, tombe de 0,016667 à zéro; le rappel ne change pas et reste nul. Au regard de la capacité à trouver des preuves, aucune amélioration mesurée n'est visible.
+| Catégorie (n) | Métrique | Étape 1 historique* | Baseline RAG code final | Hybride SQL+RAG | Δ hybride − baseline |
+|---|---|---:|---:|---:|---:|
+| Simple (7) | Fidélité | 0.857143 | 0.857143 | 0.714286 | -0.142857 |
+| Simple (7) | Pertinence réponse | 0.000000 | 0.822681 | 0.652769 | -0.169912 |
+| Simple (7) | Précision contexte | 0.000000 | 0.535714 | 0.535714 | +0.000000 |
+| Simple (7) | Rappel contexte | 0.000000 | 0.428571 | 0.285714 | -0.142857 |
+| Complexe (7) | Fidélité | 0.928571 | 0.903061 | 0.952381 | +0.049320 |
+| Complexe (7) | Pertinence réponse | 0.117950 | 0.832887 | 0.831026 | -0.001861 |
+| Complexe (7) | Précision contexte | 0.000000 | 0.626984 | 0.588095 | -0.038889 |
+| Complexe (7) | Rappel contexte | 0.000000 | 0.357143 | 0.404762 | +0.047619 |
+| Bruité (8) | Fidélité | 0.968750 | 1.000000 | 0.986111 | -0.013889 |
+| Bruité (8) | Pertinence réponse | 0.000000 | 0.707588 | 0.814388 | +0.106800 |
+| Bruité (8) | Précision contexte | 0.062500 | 0.746354 | 0.621354 | -0.125000 |
+| Bruité (8) | Rappel contexte | 0.000000 | 0.375000 | 0.375000 | +0.000000 |
+| Hors-périmètre / numérique (8) | Fidélité | 0.959375 | 0.512500 | 0.885417 | +0.372917 |
+| Hors-périmètre / numérique (8) | Pertinence réponse | 0.768200 | 0.194499 | 0.692281 | +0.497782 |
+| Hors-périmètre / numérique (8) | Précision contexte | 0.000000 | 0.000000 | 1.000000 | +1.000000 |
+| Hors-périmètre / numérique (8) | Rappel contexte | 0.000000 | 0.000000 | 0.322917 | +0.322917 |
 
-### 4.3 Comparatif par catégorie et deltas
+![Comparatif des scores RAGAS par catégorie](comparatif_categories_ragas.png)
 
-| Catégorie (n) | Métrique | Avant | Après | Δ Après − Avant |
-|---|---|---:|---:|---:|
-| simple (n=7) | Fidélité | 0.857143 | 0.857143 | 0.000000 |
-| simple (n=7) | Pertinence de réponse | 0.000000 | 0.117400 | 0.117400 |
-| simple (n=7) | Précision contextuelle | 0.000000 | 0.000000 | 0.000000 |
-| simple (n=7) | Rappel contextuel | 0.000000 | 0.000000 | 0.000000 |
-| complexe (n=7) | Fidélité | 0.928571 | 0.971429 | 0.042858 |
-| complexe (n=7) | Pertinence de réponse | 0.117950 | 0.125188 | 0.007238 |
-| complexe (n=7) | Précision contextuelle | 0.000000 | 0.000000 | 0.000000 |
-| complexe (n=7) | Rappel contextuel | 0.000000 | 0.000000 | 0.000000 |
-| bruitée (n=8) | Fidélité | 0.968750 | 0.968750 | 0.000000 |
-| bruitée (n=8) | Pertinence de réponse | 0.000000 | 0.100650 | 0.100650 |
-| bruitée (n=8) | Précision contextuelle | 0.062500 | 0.000000 | -0.062500 |
-| bruitée (n=8) | Rappel contextuel | 0.000000 | 0.000000 | 0.000000 |
-| hors-périmètre/numérique (n=8) | Fidélité | 0.959375 | 0.812500 | -0.146875 |
-| hors-périmètre/numérique (n=8) | Pertinence de réponse | 0.768200 | 0.671171 | -0.097029 |
-| hors-périmètre/numérique (n=8) | Précision contextuelle | 0.000000 | 0.000000 | 0.000000 |
-| hors-périmètre/numérique (n=8) | Rappel contextuel | 0.000000 | 0.000000 | 0.000000 |
+Lecture des deltas hybride−baseline :
+- **Simple (n=7)** : Δ hybride−baseline F/AR/CP/CR = **-0.143 / -0.170 / +0.000 / -0.143**.
+- **Complexe (n=7)** : Δ hybride−baseline F/AR/CP/CR = **+0.049 / -0.002 / -0.039 / +0.048**.
+- **Bruité (n=8)** : Δ hybride−baseline F/AR/CP/CR = **-0.014 / +0.107 / -0.125 / +0.000**.
+- **Hors-périmètre / numérique (n=8)** : Δ hybride−baseline F/AR/CP/CR = **+0.373 / +0.498 / +1.000 / +0.323**.
 
-![Comparatif par catégorie](comparatif_avant_apres_ragas.png)
+Le gain sur la catégorie hors-périmètre/numérique est compatible avec l’apport du chemin SQL sur les demandes tabulaires; il ne prouve pas que toutes les réponses numériques soient exactes. Les questions simples/narratives ne profitent pas de façon uniforme du routage hybride; certains cas sont orientés vers SQL alors que leur preuve est dans un commentaire ou un document.
 
-Lecture des deltas :
-- **Simple (7)** : fidélité pratiquement inchangée (écart d'arrondi inférieur à 0,000001; Avant publié à 6 décimales), pertinence +0,117400; récupération nulle.
-- **Complexe (7)** : fidélité +0,042858 et pertinence +0,007238; précision/rappel restent nuls.
-- **Bruité (8)** : fidélité inchangée; pertinence +0,100650, mais précision contextuelle −0,062500, de 0,062500 à zéro.
-- **Hors-périmètre/numérique (8)** : détérioration la plus nette : fidélité −0,146875 et pertinence −0,097029; précision/rappel nuls. La moyenne de pertinence reste cependant plus élevée que dans les autres catégories.
+### 4.4 Comparatif par route et cas représentatifs
 
-### 4.4 Exemples concrets (questions, réponses et références Après)
+Moyennes calculées depuis les lignes détaillées et les routes observées :
 
-**Réponse numériquement pertinente, mais factuellement erronée — Randle.** À « Dans un commentaire sur le tir de Randle, quel pourcentage à trois points est mentionné ? », le système répond **32,3 %** (scores F/AR/CP/CR = **0,000000 / 0,821802 / 0 / 0**). La référence attend l'affirmation du commentaire : **45 %**, comparé à 33 % en carrière. La statistique Excel récupérée ne répond pas à l'attribution du commentaire. Le score élevé d'answer relevancy ne suffit pas à établir la justesse.
+| Route | n | F | AR | CP | CR | SQL générée | Erreur SQL |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Baseline RAG code final | 30 | 0.814048 | 0.626856 | 0.470324 | 0.283333 | 0 | 0 |
+| Hybride · rag | 16 | 0.878472 | 0.808913 | 0.664844 | 0.427083 | 0 | 0 |
+| Hybride · sql | 9 | 0.842593 | 0.677836 | 1.000000 | 0.287037 | 9 | 0 |
+| Hybride · sql_fallback_rag | 5 | 1.000000 | 0.679355 | 0.240000 | 0.200000 | 5 | 1 |
 
-**Erreur de classement Excel — points.** À « D'après la feuille Excel, quel joueur a marqué le plus de points et combien ? », la réponse donne Jalen Brunson et Kevin Durant à **1 690**; la référence est **Shai Gilgeous-Alexander (OKC), 2 485**. Scores **0,500000 / 0,741758 / 0 / 0**.
+![Moyennes des quatre métriques par route](scores_par_route_ragas.png)
 
-**Autres échecs numériques directs.** Le système répond Tyler Herro **3 018** pour le deuxième total de points (attendu Anthony Edwards, 2 180; AR 0,722684); Rudy Gobert **785** rebonds au lieu d'Ivica Zubac **1 008** (AR 0,793294); Nikola Jokić **714** passes au lieu de Trae Young **882** (AR 0,819188); Brook Lopez **152 contres en 80 matchs** au lieu de Victor Wembanyama **175 en 46 matchs** (AR 0,781082). Le meilleur 3P% avec au moins 100 tentatives est donné comme Danté Exum 43,4 %, au lieu de Seth Curry 45,6 % (F/AR 0,5/0,770951). Toutes les réponses de ces exemples affichent précision et rappel contextuels **0**.
+Les tailles de groupes sont petites (n=5 pour `sql_fallback_rag`, n=9 pour `sql`); les moyennes par route ne sont donc pas des estimations stables et les groupes ne sont pas comparables sans tenir compte de la nature des questions. Les scores de la route hybride `rag` ne sont pas la même population que les 30 questions de la baseline RAG.
 
-**Réponse prudente mais échec de preuve — Orlando Magic.** À la question sur l'équipe trouvée impressionnante malgré un mauvais tir, la réponse dit qu'aucun contexte ne permet de l'identifier, alors que la référence est « the Magic » (Orlando). Scores **1 / 0 / 0 / 0**. Cette abstention est cohérente avec les contextes reçus mais ne satisfait pas la demande.
+**Erreur SQL `ILIKE` — question sur le tir de Randle.** La question « Dans un commentaire sur le tir de Randle, quel pourcentage à trois points est mentionné ? » est classée `sql_fallback_rag`. La requête générée utilise `report_type ILIKE ... OR payload ILIKE ...`, opérateur non pris en charge par SQLite, et renvoie `OperationalError: near "ILIKE": syntax error`. Après fallback, la réponse ne trouve aucun pourcentage pertinent dans les contextes et mentionne le 50/35/92 de Jalen Brunson; la référence attend l’affirmation d’un commentateur selon laquelle Randle est à 45 % (33 % en carrière). Scores hybride F/AR/CP/CR = **1,000000 / 0,000000 / 0,000000 / 0,000000**. C’est à la fois un défaut de dialecte SQL, un routage de demande de commentaire vers SQL, et un fallback qui ne récupère pas la bonne preuve.
 
-**Pertinence apparente élevée sur question hors domaine, avec abstention.** À la question sur le match des Oilers d'Edmonton avant d'accueillir les Panthers, la réponse indique qu'aucun contenu hockey n'est présent, conformément au contexte NBA mais pas à la référence (Kings, Golden Knights, Stars à l'extérieur). AR **0,805200**, fidélité **1**, récupération **0/0**. Ce cas illustre la prudence face au corpus inadéquat et la faiblesse des scores sémantiques comme seul critère de réussite.
+**Question améliorée selon les quatre scores — 3P% avec seuil.** « En exigeant au moins 100 tentatives (3PA), quel joueur a le meilleur pourcentage à trois points (3P%) dans l’Excel ? » passe de F/AR/CP/CR **0,000000 / 0,086863 / 0,000000 / 0,000000** (baseline) à **0,750000 / 0,697382 / 1,000000 / 0,500000** (hybride; route `sql`). Δ moyen non pondéré des quatre métriques **+0,715130**, le plus grand dans ce petit jeu apparié. Ce score agrégé descriptif n’est pas une métrique officielle et ne constitue pas à lui seul une validation de la réponse contre l’Excel.
 
-**Garde-fou utile mais base insuffisante.** À la question sur la prédiction Wolves contre Lakers, la réponse s'abstient correctement faute de contexte; la référence attend une prédiction de victoire des Wolves en six matchs. Scores **1 / 0 / 0 / 0**. Le produit a besoin à la fois de documents couvrant les discussions et d'un comportement explicite d'abstention bien évalué.
+**Question dégradée selon les quatre scores — Randle.** Pour la question citée ci-dessus, la baseline a F/AR/CP/CR **1,000000 / 0,916147 / 0,000000 / 0,000000** et l’hybride **1,000000 / 0,000000 / 0,000000 / 0,000000** (Δ moyen **−0,229037**). La référence permet de voir que les contextes et la réponse restent insuffisants dans les deux runs; le score d’answer relevancy de baseline n’était donc pas synonyme de justesse.
+
+**Questions les plus améliorées/dégradées par métrique (appariement par question).** Les variations ci-dessous sont des deltas de scores, pas des changements certifiés d’exactitude.
+
+| Métrique | Question la plus améliorée (Δ) | Question la plus dégradée (Δ) |
+|---|---|---|
+| Fidélité | Sans seuil de tentatives, quelle est la meilleure 3P% inscrite dans l'Excel et quels joueurs sont ex æquo ? (**+1.000000**) | Quelle équipe l'auteur du fil dit-il avoir trouvée impressionnante malgré un tir médiocre ? (**-0.500000**) |
+| Pertinence réponse | Dans le débat audiences/marketing, un commentaire dit que les matchs sont quasi impossibles à regarder toute la saison: quelle conséquence il avance? (**+0.804041**) | Dans un commentaire sur le tir de Randle, quel pourcentage à trois points est mentionné ? (**-0.916147**) |
+| Précision contexte | Quel joueur a le plus de rebonds totaux selon la colonne REB de l'Excel ? (**+1.000000**) | Quelle efficacité relative (rTS) le texte attribue-t-il à Reggie Miller pendant sa période 1991–2002 ? (**-0.500000**) |
+| Rappel contexte | Pourquoi l'auteur du fil sur la finale potentielle juge-t-il étonnant que le duel soit traité de « snoozefest » ? (**+0.500000**) | Quels deux joueurs l'auteur cite-t-il comme duo d'ailiers du Magic ? (**-0.500000**) |
+
+
+**Exemple de réponse narrative affectée par le mauvais chemin.** « Selon un commentaire, combien de fois les Timberwolves avaient-ils battu OKC cette saison-là ? » est routée `sql`; par rapport à la baseline, la pertinence passe de **0,900261** à **0,562278**, le rappel de **0,500000** à **0,000000** et la fidélité de **1,000000** à **0,500000**. Cela illustre la fragilité du signal lexical, bien que la question évoque un commentaire plutôt qu’un calcul tabulaire.
 
 ## 5. Analyse critique — limites, biais et risques
 
-1. **Le run Après n'atteste pas le chemin SQL.** Malgré les scripts d'intégration et le but annoncé, `ragas_scores.csv` ne contient aucune observation SQL : 30/30 RAG, SQL générée et erreurs SQL absentes. Les chiffres évaluent donc un parcours documentaire, pas une comparaison expérimentale RAG+SQL fonctionnelle. Il faut publier les sorties SQL réelles et scorer celles-ci avant de conclure à un gain Étape 3.
-2. **Routage NL→SQL fragile.** L'heuristique lexicale manque des formulations numériques sans mots-clés et peut diriger vers SQL des formulations ambiguës (« meilleur »). Elle ne comprend pas le besoin de source d'une demande (statistique d'un tableau vs affirmation rapportée d'un commentateur). Le fallback RAG peut donner une réponse plausible sur des données de tableau mal alignées plutôt qu'un message d'échec explicite.
-3. **Sécurité de requête à tester en profondeur.** La validation, la lecture seule, le LIMIT et l'authorizer sont des protections utiles; elles n'éliminent pas tous les risques de requêtes coûteuses, de schéma prompt-injecté, ni les erreurs logiques. Ajouter timeout/progress handler, limites de complexité, allowlist de tables/colonnes et tests adversariaux.
-4. **Couverture et taille d'échantillon.** Le jeu n'a que 30 questions, quatre catégories et peu de variations de formulation. Le résultat ne garantit ni robustesse, ni couverture de saisons, équipes, opérations de calcul, demandes multi-tours, abstention ou injection. Les références de certaines questions calculées (somme, maximum brut, seuil minimal) doivent être auditées avec la provenance et la règle exacte.
-5. **Biais du juge RAGAS.** Les scores dépendent du modèle juge, de son prompt, de ses embeddings et versions. Faithfulness peut avantager les abstentions; answer relevancy peut récompenser des réponses proches lexicalement même si le chiffre ou l'attribution est faux. Le rappel/précision à zéro, répétés ici, sont alarmants mais demandent une revue par échantillon humain et des assertions exactes dédiées.
-6. **Quotas et latence API.** L'export baseline décrit des mécanismes de retry et un export partiel antérieur mentionnait des HTTP 503. L'export Après courant est sans erreur technique, mais l'absence d'erreur sur 30 requêtes ne caractérise pas le comportement sous charge. Le parcours hybride peut appeler un LLM pour SQL puis un autre pour reformuler; mesurer latence p50/p95, quotas, coût et retries.
-7. **Données, en-têtes et OCR.** L'import Excel repose sur des en-têtes/positions attendus, dont l'alias inhabituel « 15:00:00 », le mapping des colonnes et des types; vérifier le dictionnaire de données, unités et saison. Journaliser rejets, lignes importées et empreinte du classeur. Les références forum dépendent d'OCR; les artefacts de reconnaissance peuvent modifier joueurs, chiffres ou contexte. Conserver l'extrait de source vérifiable.
-8. **Sécurité TLS.** Le rapport Étape 1 note que `ssl_bypass.py` désactive globalement la vérification TLS et que la configuration associée l'active. C'est un risque majeur pour l'intégrité/confidentialité des appels API; supprimer cette désactivation pour la production et réparer la chaîne de certificats.
-9. **Traçabilité/comparabilité.** Aucun manifeste de run suffisamment complet n'est fourni pour attester modèle effectif, version de dépendances, identifiant des données/index, réglages, cache ou configuration juge. En plus, les exports CSV portent des noms semblables, avec des révisions différentes; geler et hasher les jeux de données et fichiers de scores.
+1. **Comparabilité de l’Étape 1.** Les scores Étape 1 proviennent du rapport historique, d’un protocole différent et d’un export antérieur. Les modèles, prompts, dépendances, index, cache, versions du juge RAGAS et conditions d’exécution ne sont pas attestés identiques. Les colonnes de comparaison historiques sont descriptives et ne permettent pas d’isoler causalement l’effet du nouveau code.
+2. **Biais NL→SQL et intention de source.** Un routeur lexical peut confondre une question mentionnant un nombre/joueur avec une demande de statistique issue du classeur. Il peut envoyer en SQL une question portant explicitement sur un commentaire (« Randle », « combien de fois »), tandis qu’une question tabulaire pourrait manquer les mots-clés. La détection doit distinguer la provenance demandée (statistique Excel vs propos d’un auteur) et disposer d’une abstention/voie de clarification.
+3. **Dialecte SQL et fallback.** L’erreur réellement observée est `ILIKE` (incompatible SQLite), sur une des cinq routes `sql_fallback_rag`; l’échec SQL n’a pas fait échouer le statut global et a produit une réponse RAG scorée. Tester les requêtes générées contre le dialecte réel, valider/préparer les requêtes, enregistrer résultat vide vs erreur, et faire un fallback explicite qui ne présente pas une réponse non étayée comme une réussite.
+4. **Exactitude métier non déduite des scores.** RAGAS mesure des propriétés sémantiques liées à la question et au contexte, pas nécessairement l’égalité exacte d’un résultat SQL, l’application correcte d’un filtre ou la fidélité de citation. Ajouter des assertions déterministes sur valeurs/noms/agrégats et une revue humaine aveugle; les références d’opinions forum doivent préserver l’attribution (« le post affirme ») plutôt que valider l’opinion comme fait.
+5. **Variance du juge LLM.** Une variation de l’ordre de **0,05** est une réserve plausible pour l’interprétation de scores LLM, mais **elle n’est pas estimée par ces CSV** : il n’y a qu’un score par question/run et aucun rerun du juge avec graine/modèle fixé ou juges indépendants. À titre de prudence, des écarts individuels inférieurs à environ 0,05 ne doivent pas être surinterprétés; même les deltas de moyennes demandent répétitions et intervalles d’incertitude avant une conclusion robuste.
+6. **Taille et composition du test.** Trente questions et quatre catégories donnent des sous-groupes de 7 ou 8; les moyennes par route hybride sont encore plus petites (5–16). Ce jeu ne garantit ni robustesse aux paraphrases, ni couverture des saisons, égalités, données manquantes, filtres ou cas limites.
+7. **Comparaison appariée, mais runs non contrôlés.** Les libellés des 30 questions se rejoignent; cependant, sans manifeste complet ni répétitions, les différences peuvent également refléter variabilité de génération/jugement, cache ou environnement. Un delta observé n’est pas un test statistique de significativité.
+8. **Sécurité de requête et exploitation.** La lecture seule, validation SQL, LIMIT et authorizer décrits dans le code sont des protections utiles, à tester avec timeout/progress handler, allowlist de tables/colonnes, limites de complexité et requêtes adversariales. Mesurer latence p50/p95, coûts, quotas et retries; les exports ne contiennent pas ces informations.
+9. **Corpus, schéma et OCR.** L’import Excel repose sur un mapping de colonnes/types; contrôler unités, saisons et rejets. Les questions forum dépendent de l’OCR et de la provenance; archiver extraits vérifiables et tester les noms/chiffres OCR. Les contextes métier/statistiques ne remplacent pas un corpus des discussions ciblées.
+10. **Traçabilité.** Conserver, pour chaque run, hash des questions/références, code, dépendances, modèles/prompts/juge, index, DB, paramètres, cache, requête SQL, sortie et route. Cela permettra de distinguer amélioration du système et variabilité de jugement.
 
 ## 6. Recommandations et plan de mise en production
 
-### Priorité 0 — rendre l'évaluation réellement comparative
-- Geler la liste de 30 questions, catégories, références et versions de corpus sous contrôle de version; corriger/faire valider humainement les ground truths, en particulier les références Excel et les requêtes impliquant des critères/statistiques.
-- Pour chaque question Après, enregistrer **route**, SQL générée, erreur, rows/résultat, contexte documentaire, réponse finale, abstention, durée, coût et modèle/version. Affirmer le statut SQL seulement si le champ de routage le confirme.
-- Rejouer les mêmes questions avec baseline RAG et système hybride versionnés; rapporter n, erreurs, NaN, taux d'abstention, latences p50/p95 et résultats exacts pour les agrégations numériques, en plus des quatre métriques RAGAS. Faire une revue humaine en aveugle des erreurs.
+### Priorité 0 — consolider une comparaison reproductible
+- Geler les 30 questions, catégories et références; joindre un manifeste de run avec versions/modèles/prompts/judge, cache, base, index et paramètres.
+- Rejouer plusieurs fois les mêmes questions pour chaque mode; répéter aussi le scoring avec le juge fixé et/ou plusieurs évaluateurs. Calculer dispersion/intervalles, plutôt que conclure sur un seul run.
+- Publier pour chaque observation route, SQL, erreur, lignes retournées, contexte, réponse, abstention, latence/coût et exactitude gold; comparer réponse tabulaire à des assertions métier exactes.
 
-### Priorité 1 — garantir l'exactitude tabulaire
-- Remplacer la détection lexicale simple par un routeur explicite (classification structurée avec seuil et décision d'abstention), et préserver le signal de provenance demandé : fait de forum → RAG; agrégat statistique → SQL.
-- Répondre par valeurs SQL typées avec noms de colonnes, unités, filtre/saison et formulation déterministe; valider chaque requête contre des cas gold et ajouter tests pour égalités, ex æquo, nulls, restrictions, sommes et seuils.
-- Protéger l'exécution avec timeout/limites, liste d'accès, base immutable read-only, bornes de sortie, journalisation et tests de prompt injection; ne pas transformer une erreur SQL en réponse inventée.
+### Priorité 1 — fiabiliser le routage et la voie SQL
+- Remplacer la détection uniquement lexicale par un routeur explicite et testable, qui prend en compte intention, source demandée et type de preuve; « commentaire/post indique » doit privilégier le RAG documentaire.
+- Générer du SQLite valide (remplacer `ILIKE`, appliquer échappement et paramètres), vérifier le schéma et les colonnes autorisées, distinguer erreur SQL d’un résultat vide et tracer chaque fallback.
+- Répondre par valeurs typées avec noms de colonnes, unités et filtres; créer des tests pour maxima, seuils, sommes, égalités, nulls et agrégations par équipe.
 
-### Priorité 2 — améliorer le RAG documentaire
-- Compléter le corpus avec OCR vérifié des discussions Reddit et métadonnées de source/page/commentaire; tester des métriques d'extraction OCR sur chiffres/noms propres.
-- Comparer recherche hybride BM25+dense, reranker, filtres de provenance et ajustement top-k/chunking; mesurer precision/recall retrieval sur passages annotés avant de changer le modèle génératif.
-- Maintenir l'abstention quand aucune source ne soutient la réponse, mais distinguer « aucune preuve dans le corpus » de « hors sujet » et tester les deux.
+### Priorité 2 — renforcer RAG et garde-fous
+- Compléter/contrôler le corpus de discussions Reddit, améliorer OCR et métadonnées page/commentaire; évaluer recall/precision de récupération sur des passages annotés.
+- Comparer recherche dense et hybride BM25+dense, reranking et filtres de provenance. Maintenir une abstention explicite quand la preuve manque; ne pas confondre absence de contexte et réponse négative factuelle.
+- Tester validation SQL, lecture seule, timeouts, LIMIT, allowlist, prompt injection et conditions d’erreur en CI.
 
-### Priorité 3 — exploitation et gouvernance
-- Fixer et consigner versions SDK/modèles/prompts/embeddings/SQLite; produire manifeste et hash de run, conserver logs RAGAS et traces Logfire avec règles de confidentialité.
-- Supprimer le contournement TLS global, gérer les certificats approuvés et secrets via gestionnaire dédié; surveiller quotas, coûts, erreurs et latences.
-- Conditionner la mise en production à un jeu de validation représentatif, seuils d'exactitude tabulaire définis, taux d'erreurs SQL nul sur les tests de sécurité, revue humaine, et procédure de rollback.
+### Priorité 3 — gouvernance et mise en production
+- Exiger un jeu de validation plus représentatif et équilibré, seuils d’exactitude métier, réussite des tests SQL/sécurité et revue humaine avant déploiement.
+- Mesurer latence/coût/quotas; tracer les versions, hashes et taux d’erreur; configurer le rollback.
+- Reprendre les réserves de sécurité Étape 1 concernant `ssl_bypass.py`/vérification TLS et supprimer tout contournement global en production; corriger la chaîne de certificats.
 
 ## 7. Conclusion
 
-Le CSV Après montre une exécution techniquement complète, une petite progression de pertinence moyenne, mais pas de gain de retrieval et des régressions vérifiables sur des réponses numériques. En particulier, `context_precision=0` et `context_recall=0` sur toutes les observations et plusieurs réponses SQL-attendues factuellement fausses interdisent de conclure à une qualité métier suffisante. Le code démontre un début d'intégration SQLite et de routage hybride; l'export d'évaluation fourni, lui, montre uniquement le chemin RAG. Une nouvelle évaluation instrumentée, intégrant des résultats SQL réels et une validation exacte contre les données sources, est requise avant mise en production.
+Sur les deux nouveaux runs appariés, l’hybride dépasse la baseline RAG code final sur les quatre moyennes RAGAS (**+0,073915 F, +0,121141 AR, +0,224259 CP, +0,063889 CR**). La distribution des routes confirme une réelle participation SQL dans 9 observations et cinq fallback RAG, contrairement au run baseline entièrement RAG. Un défaut concret de dialecte (`ILIKE`) a été observé, et le routage a également envoyé des questions de commentaire vers SQL. Les gains, particulièrement sur la catégorie numérique, sont prometteurs mais ne certifient pas l’exactitude métier ni la robustesse. L’étape 1 historique reste un repère à protocole distinct. Répétitions contrôlées, assertions de vérité terrain, vérification du routage et validation humaine restent nécessaires avant toute conclusion de mise en production.
 
-## Annexe A — convention et réserves des chiffres
+## Annexe A — conventions et limites des chiffres
 
-- « Avant » et ses valeurs par catégorie sont repris du rapport Étape 1 demandé comme source baseline; le delta est calculé sur ces valeurs publiées à six décimales.
-- « Après » est calculé depuis `ragas_scores.csv` (moyennes des 30 lignes). Le CSV agrégé fourni a été rapproché des moyennes de ces lignes.
-- **Incohérence d'archive à résoudre :** un fichier supplémentaire `ragas_scores(1).csv` est présent en entrée et comporte lui aussi 30 lignes `ok` sans NaN de métriques, mais ses scores calculés (moyennes: F=0.932222, AR=0.647965, CP=0.572361, CR=0.319444) diffèrent des valeurs de baseline déclarées dans le rapport et de l'agrégé par catégorie reçu. Il n'a pas été substitué silencieusement au chiffre « Avant » du rapport; son rattachement à un run doit être clarifié.
-- Les deltas sont des écarts de scores observés, pas des tests de significativité statistique. Une variation affichée proche de zéro peut provenir de l'arrondi de la baseline.
+- Étape 1 historique : moyennes globales et catégories transcrites du `RAPPORT_ETAPE_1_AUDIT_RAG.md`; le rapport historique indique n=30 et aucun NaN métrique. Les valeurs de médiane historiques sont reprises du même rapport.
+- Baseline RAG code final : calculée depuis `baseline_ragas_scores.csv` (30 lignes); moyenne arithmétique des lignes, par catégorie et par route.
+- Hybride SQL+RAG : calculé depuis `ragas_scores.csv` (30 lignes); même traitement. Les CSV agrégés par catégorie concordent avec les valeurs calculées depuis les lignes détaillées aux décimales exportées.
+- Δ hybride−baseline est une différence de moyennes pour les deux nouveaux runs appariés sur les libellés de question; Δ baseline−Étape 1 est une référence descriptive seulement, car le protocole historique est différent.
+- Les scores sont rapportés à six décimales. Les écarts observés ne sont pas des tests de significativité; la variabilité du juge d’environ 0,05 est mentionnée comme réserve, non comme statistique calculée sur ces exports.
+- Le CSV comparatif regroupe les lignes globales, par catégorie et par route; les valeurs historiques non disponibles par route sont laissées vides.

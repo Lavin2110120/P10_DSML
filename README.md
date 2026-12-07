@@ -2,7 +2,7 @@
 
 Projet OpenClassrooms **P10 Data Scientist** : assistant d’analyse de performance basketball NBA combinant recherche documentaire (RAG) et interrogation de données structurées (SQL/SQLite). Les questions narratives sont traitées à partir du corpus documentaire; les questions statistiques peuvent être dirigées vers la base NBA.
 
-> **État de l’évaluation :** les scores RAGAS présentés plus bas proviennent d’un run de 30 questions où `route_used` vaut `rag` pour les 30 réponses. Ils ne démontrent donc pas, à eux seuls, la qualité du parcours SQL hybride.
+> **État de l’évaluation :** les résultats comparatifs RAGAS présentés plus bas couvrent deux runs de 30 questions : une baseline entièrement `rag` et un run hybride (16 `rag`, 9 `sql`, 5 `sql_fallback_rag`). Ils ne démontrent pas, à eux seuls, l’exactitude métier de toutes les réponses.
 
 ## Architecture et arborescence
 
@@ -138,13 +138,37 @@ Relancer localement avec `make test`. Les chiffres ci-dessus sont les résultats
 
 ## Synthèse de l’évaluation RAGAS
 
-Comparaison Avant/Après sur **30 questions**; **0 NaN** pour chacune des quatre métriques dans les résultats évalués. Les valeurs sont les moyennes rapportées dans l’audit.
+Comparaison Avant/Après sur **30 questions**; les quatre métriques sont renseignées pour toutes les réponses évaluées. La baseline est le RAG final seul; l’après correspond au routage hybride SQL+RAG.
 
-| Métrique | Avant | Après |
-|---|---:|---:|
-| Fidélité (`faithfulness`) | 0,9308 | 0,9017 |
-| Pertinence de réponse (`answer_relevancy`) | 0,2324 | 0,2624 |
-| Précision contextuelle (`context_precision`) | 0,0167 | 0,0000 |
-| Rappel contextuel (`context_recall`) | 0,0000 | 0,0000 |
+### Résultats globaux — Avant / Après
 
-La pertinence moyenne progresse légèrement, mais les mesures de récupération restent nulles après et la fidélité recule. **`route_used` est resté `rag` pendant le run évalué** : ces résultats mesurent le parcours documentaire et ne valident pas le chemin SQL. Plusieurs réponses numériques doivent également être vérifiées par rapport aux données de référence. Pour la méthodologie, les résultats par catégorie, exemples, limites et recommandations, consulter l’audit complet [`RAPPORT_FINAL_MISE_EN_PLACE_EVALUATION_RAG.md`](RAPPORT_FINAL_MISE_EN_PLACE_EVALUATION_RAG.md).
+| Métrique | Avant — Baseline RAG code final | Après — Hybride SQL+RAG | Évolution |
+|---|---:|---:|---:|
+| Fidélité (`faithfulness`) | 0.8142 | 0.8884 | +0.0742 |
+| Pertinence de réponse (`answer_relevancy`) | 0.6269 | 0.7478 | +0.1209 |
+| Précision contextuelle (`context_precision`) | 0.4700 | 0.6952 | +0.2252 |
+| Rappel contextuel (`context_recall`) | 0.2833 | 0.3469 | +0.0636 |
+
+### Résultats par catégorie
+
+Moyennes RAGAS par catégorie (F/AR/CP/CR). Les scores sont présentés dans l’ordre fidélité, pertinence de réponse, précision contextuelle et rappel contextuel.
+
+| Catégorie (n) | Avant — Baseline RAG (F / AR / CP / CR) | Après — Hybride SQL+RAG (F / AR / CP / CR) |
+|---|---|---|
+| Simple (7) | 0.857143 / 0.822681 / 0.535714 / 0.428571 | 0.714286 / 0.652769 / 0.535714 / 0.285714 |
+| Complexe (7) | 0.903061 / 0.832887 / 0.626984 / 0.357143 | 0.952381 / 0.831026 / 0.588095 / 0.404762 |
+| Bruité (8) | 1.000000 / 0.707588 / 0.746354 / 0.375000 | 0.986111 / 0.814388 / 0.621354 / 0.375000 |
+| Hors-périmètre / numérique (8) | 0.512500 / 0.194499 / 0.000000 / 0.000000 | 0.885417 / 0.692281 / 1.000000 / 0.322917 |
+
+### Répartition et scores par route
+
+La baseline utilise uniquement la route RAG. Le run hybride comprend 16 routes `rag`, 9 routes `sql` et 5 routes `sql_fallback_rag`.
+
+| Run / route | n | Fidélité | Pertinence | Précision contexte | Rappel contexte | Erreurs SQL |
+|---|---:|---:|---:|---:|---:|---:|
+| Baseline RAG code final | 30 | 0.8142 | 0.6269 | 0.4700 | 0.2833 | 0 |
+| Hybride · `rag` | 16 | 0.878472 | 0.808913 | 0.664844 | 0.427083 | 0 |
+| Hybride · `sql` | 9 | 0.842593 | 0.677836 | 1.000000 | 0.287037 | 0 |
+| Hybride · `sql_fallback_rag` | 5 | 1.000000 | 0.679355 | 0.240000 | 0.200000 | 1 |
+
+Les scores globaux progressent sur les quatre métriques avec le parcours hybride, mais ils ne constituent pas un taux d’exactitude métier. Les résultats varient selon les catégories et les routes; les groupes `sql` (n=9) et `sql_fallback_rag` (n=5) sont petits. Une erreur de dialecte SQL `ILIKE`, non pris en charge par SQLite, a été observée dans un fallback RAG. Le gain marqué sur les demandes hors-périmètre/numériques est encourageant, sans valider à lui seul chaque réponse chiffrée. Pour la méthodologie, les cas représentatifs, les limites et les recommandations, consulter le rapport complet [`RAPPORT_FINAL_MISE_EN_PLACE_EVALUATION_RAG.md`](RAPPORT_FINAL_MISE_EN_PLACE_EVALUATION_RAG.md).
