@@ -27,7 +27,6 @@ _STATISTICAL_QUESTION = re.compile(
 from database.sql_tool import build_nba_sql_tool
 
 sql_tool = build_nba_sql_tool()
-answer = sql_tool.invoke({"question": question})
 
 def is_statistical_question(question: str) -> bool:
     """Heuristic routing, deliberately lightweight and safe for offline use."""
